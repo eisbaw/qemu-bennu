@@ -4162,7 +4162,10 @@ static void virtio_net_reset(VirtIODevice *vdev)
     n->nobcast = 0;
     /* multiqueue is disabled by default */
     n->curr_queue_pairs = 1;
-    timer_del(n->announce_timer.tm);
+    /* A load with announce-rounds 0 freed the timer (post_load). */
+    if (n->announce_timer.tm) {
+        timer_del(n->announce_timer.tm);
+    }
     n->announce_timer.round = 0;
     n->status &= ~VIRTIO_NET_S_ANNOUNCE;
 
