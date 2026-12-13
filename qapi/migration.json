@@ -1587,6 +1587,12 @@
 #     closed (packets the guest sends from now on are tagged with the
 #     next one)
 #
+# @stopped-t: with @resume: when the VM had stopped, host realtime
+#     nanoseconds
+#
+# @cont-t: with @resume: when the VM was resumed, host realtime
+#     nanoseconds
+#
 # Since: 11.1
 ##
 { 'struct': 'BennuCut',
@@ -1594,7 +1600,8 @@
             'ram-block': 'str',
             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
             'copy-us': 'uint64', '*plant-cleared': 'bool',
-            '*queue-epoch': 'uint64' } }
+            '*queue-epoch': 'uint64', '*stopped-t': 'uint64',
+            '*cont-t': 'uint64' } }
 
 ##
 # @x-bennu-cut:
@@ -1623,6 +1630,13 @@
 #     and clear its dirty bits; required on the first cut.  Without it
 #     a dirty bit in such a block fails the cut.
 #
+# @resume: the VM must be running: stop it, cut, and resume it, in one
+#     command (no monitor round trips inside the pause).  A failed cut
+#     leaves the VM stopped, so it can be retried in the same window.
+#
+# @vmdesc: write the JSON description at the end of the device state
+#     (default true); only stream parsers need it, a load does not
+#
 # Features:
 #
 # @unstable: This command is experimental.
@@ -1632,7 +1646,8 @@
 { 'command': 'x-bennu-cut',
   'data': { 'filename': 'str', '*skip-zero': 'bool',
             '*plant-clear-page': 'uint64',
-            '*plant-fail-after-clear': 'bool', '*blocks': 'bool' },
+            '*plant-fail-after-clear': 'bool', '*blocks': 'bool',
+            '*resume': 'bool', '*vmdesc': 'bool' },
   'returns': 'BennuCut',
   'features': [ 'unstable' ] }
 
