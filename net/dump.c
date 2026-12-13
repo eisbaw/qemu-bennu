@@ -36,6 +36,8 @@
 
 typedef struct DumpState {
     int64_t start_ts;
+    /* Stamp packets with the host's real time, not the guest clock. */
+    bool host_clock;
     int fd;
     int pcap_caplen;
 } DumpState;
@@ -75,10 +77,11 @@ static ssize_t dump_receive_iov(DumpState *s, const struct iovec *iov, int cnt,
         return size;
     }
 
-    ts = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    ts = s->host_clock ? g_get_real_time() :
+        qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + s->start_ts * 1000000;
     caplen = size > s->pcap_caplen ? s->pcap_caplen : size;
 
-    hdr.ts.tv_sec = ts / 1000000 + s->start_ts;
+    hdr.ts.tv_sec = ts / 1000000;
     hdr.ts.tv_usec = ts % 1000000;
     hdr.caplen = caplen;
     hdr.len = size;
@@ -220,6 +223,16 @@ static void file_dump_set_filename(Object *obj, const char *value, Error **errp)
     nfds->filename = g_strdup(value);
 }
 
+static bool filter_dump_get_host_clock(Object *obj, Error **errp)
+{
+    return FILTER_DUMP(obj)->ds.host_clock;
+}
+
+static void filter_dump_set_host_clock(Object *obj, bool value, Error **errp)
+{
+    FILTER_DUMP(obj)->ds.host_clock = value;
+}
+
 static void filter_dump_instance_init(Object *obj)
 {
     NetFilterDumpState *nfds = FILTER_DUMP(obj);
@@ -242,6 +255,9 @@ static void filter_dump_class_init(ObjectClass *oc, const void *data)
                               filter_dump_set_maxlen, NULL, NULL);
     object_class_property_add_str(oc, "file", file_dump_get_filename,
                                   file_dump_set_filename);
+    object_class_property_add_bool(oc, "x-host-clock",
+                                   filter_dump_get_host_clock,
+                                   filter_dump_set_host_clock);
 
     nfc->setup = filter_dump_setup;
     nfc->cleanup = filter_dump_cleanup;

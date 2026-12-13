@@ -446,12 +446,22 @@
 # @maxlen: maximum number of bytes in a packet that are stored
 #     (default: 65536)
 #
+# @x-host-clock: stamp packets with the host's real time instead of
+#     the guest clock, which stops while the VM is stopped
+#     (default: false; since 11.1)
+#
+# Features:
+#
+# @unstable: Member @x-host-clock is experimental.
+#
 # Since: 2.5
 ##
 { 'struct': 'FilterDumpProperties',
   'base': 'NetfilterProperties',
   'data': { 'file': 'str',
-            '*maxlen': 'uint32' } }
+            '*maxlen': 'uint32',
+            '*x-host-clock': { 'type': 'bool',
+                               'features': [ 'unstable' ] } } }
 
 ##
 # @FilterMirrorProperties:
