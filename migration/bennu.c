@@ -33,6 +33,7 @@
 #include "system/ramblock.h"
 #include "system/ramlist.h"
 #include "system/runstate.h"
+#include "migration/blocker.h"
 #include "migration/global_state.h"
 #include "migration/misc.h"
 #include "ram.h"
@@ -42,6 +43,11 @@
 
 /* Dirty tracking runs from the first cut on and is never stopped. */
 static bool bennu_tracking;
+/*
+ * Held while tracking: a stock migration or snapshot would end with
+ * memory_global_dirty_log_stop() and silently blind every later cut.
+ */
+static Error *bennu_blocker;
 
 /*
  * The one shared RAM block (guest RAM), or NULL with @errp set.  Every
@@ -174,8 +180,14 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         return NULL;
     }
     if (!bennu_tracking) {
+        error_setg(&bennu_blocker, "x-bennu-cut tracks dirty pages; a "
+                   "migration or snapshot would stop that tracking");
+        if (migrate_add_blocker(&bennu_blocker, errp) < 0) {
+            return NULL;
+        }
         /* Every page is dirty until the first sync: the first cut is whole. */
         if (!memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, errp)) {
+            migrate_del_blocker(&bennu_blocker);
             return NULL;
         }
         bennu_tracking = true;
