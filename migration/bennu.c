@@ -107,6 +107,26 @@ static GByteArray *bennu_save_devices(Error **errp)
     return out;
 }
 
+/*
+ * Mark dirty again every page of @rb that @snap holds dirty, for a cut
+ * that failed after physical_memory_snapshot_and_clear_dirty().
+ */
+static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
+                               uint64_t npages)
+{
+    size_t psize = qemu_target_page_size();
+    uint64_t i;
+
+    for (i = 0; i < npages; i++) {
+        ram_addr_t addr = rb->offset + i * psize;
+
+        if (physical_memory_snapshot_get_dirty(snap, addr, psize)) {
+            physical_memory_set_dirty_range(addr, psize,
+                                            1 << DIRTY_MEMORY_MIGRATION);
+        }
+    }
+}
+
 static bool bennu_write(int fd, const void *buf, size_t len,
                         const char *what, Error **errp)
 {
@@ -177,7 +197,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         /* Fault for tests: the cut fails once the bitmap is cleared. */
         error_setg(errp, "x-bennu-cut: planted failure after the dirty "
                    "bitmap was cleared");
-        goto out;
+        goto fail;
     }
 
     ret = g_new0(BennuCut, 1);
@@ -232,6 +252,8 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
     goto out;
 
 fail:
+    /* The bits are cleared: give them back, or the next cut misses them. */
+    bennu_remark_dirty(rb, snap, npages);
     qapi_free_BennuCut(ret);
     ret = NULL;
 out:

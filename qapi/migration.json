@@ -1594,8 +1594,9 @@
 # memory-backend-file: device state, then the final dirty sync, then
 # the RAM pages dirtied since the previous cut (the first cut: all),
 # written to @filename (see migration/bennu.c for the layout).  Starts
-# dirty tracking on first use; it is never stopped.  Any error after
-# the bitmap was cleared loses dirty pages: treat it as fatal.
+# dirty tracking on first use; it is never stopped.  A cut that
+# fails after the bitmap was cleared marks those pages dirty again,
+# so the next cut carries them.
 #
 # @filename: output file, created or truncated
 #
