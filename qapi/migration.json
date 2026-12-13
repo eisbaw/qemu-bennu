@@ -1605,6 +1605,9 @@
 # @plant-clear-page: planted bug for tests: drop the dirty bit of the
 #     page at this byte offset in the RAM block before the copy
 #
+# @plant-fail-after-clear: fault for tests: fail right after the dirty
+#     bitmap was snapshotted and cleared
+#
 # Features:
 #
 # @unstable: This command is experimental.
@@ -1613,7 +1616,8 @@
 ##
 { 'command': 'x-bennu-cut',
   'data': { 'filename': 'str', '*skip-zero': 'bool',
-            '*plant-clear-page': 'uint64' },
+            '*plant-clear-page': 'uint64',
+            '*plant-fail-after-clear': 'bool' },
   'returns': 'BennuCut',
   'features': [ 'unstable' ] }
 

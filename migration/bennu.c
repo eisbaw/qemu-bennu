@@ -120,6 +120,8 @@ static bool bennu_write(int fd, const void *buf, size_t len,
 BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_skip_zero, bool skip_zero,
                           bool has_plant_clear_page, uint64_t plant_clear_page,
+                          bool has_plant_fail_after_clear,
+                          bool plant_fail_after_clear,
                           Error **errp)
 {
     size_t psize = qemu_target_page_size();
@@ -171,6 +173,12 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
                                                     npages * psize,
                                                     DIRTY_MEMORY_MIGRATION);
     t2 = get_clock_realtime();
+    if (plant_fail_after_clear) {
+        /* Fault for tests: the cut fails once the bitmap is cleared. */
+        error_setg(errp, "x-bennu-cut: planted failure after the dirty "
+                   "bitmap was cleared");
+        goto out;
+    }
 
     ret = g_new0(BennuCut, 1);
     host = qemu_ram_get_host_addr(rb);
