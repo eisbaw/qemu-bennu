@@ -155,11 +155,14 @@ static bool bennu_write(int fd, const void *buf, size_t len,
     return true;
 }
 
-/* All of @iov (@cnt entries, consumed) to @fd, IOV_MAX at a time. */
+/*
+ * All of @iov (@cnt entries, consumed) to @fd, IOV_MAX at a time.  A cut
+ * with no dirty page has only an empty index entry: nothing to write.
+ */
 static bool bennu_writev(int fd, struct iovec *iov, unsigned int cnt,
                          Error **errp)
 {
-    while (cnt) {
+    while (cnt && iov_size(iov, cnt)) {
         ssize_t n = writev(fd, iov, MIN(cnt, IOV_MAX));
 
         if (n < 0 && errno == EINTR) {
