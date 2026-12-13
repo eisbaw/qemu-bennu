@@ -6,11 +6,17 @@
  *
  * Guest RAM must be one shared memory-backend-file; the standby keeps its
  * own copy of that file current from the pages written here. Other RAM
- * blocks must be read-only (ROMs): they are neither tracked nor saved.
+ * blocks must be read-only (BIOS, option ROMs, ACPI blobs): a standby
+ * started with -incoming leaves them empty, so they are shipped once, in
+ * the cut with @blocks, and the standby loads them by name with
+ * x-bennu-load-blocks before its device state.  A dirty bit in one of
+ * them after that fails the cut.
  *
  * Output file, all integers little endian:
  *   <pages> x u64   page index within the shared RAM block, ascending
  *   <pages> x page  page contents, same order
+ *   <blocks> bytes  with @blocks: per non-shared block, u32 name length,
+ *                   name, u64 length, contents
  *   <blob> bytes    device state: a migration stream without RAM sections
  *                   (header, configuration, devices, EOF, vmdesc), which a
  *                   stock "migrate-incoming" loads
@@ -143,11 +149,79 @@ static bool bennu_write(int fd, const void *buf, size_t len,
     return true;
 }
 
+/*
+ * The non-shared blocks were shipped (x-bennu-cut with @blocks) and their
+ * dirty bits cleared; from then on any dirty bit in them is an error.
+ */
+static bool bennu_blocks_shipped;
+
+/*
+ * Every non-shared migratable block to @fd as records of u32 name length,
+ * name, u64 used length and contents; their dirty bits are cleared.
+ * Adds the bytes written to @bytes.
+ */
+static bool bennu_write_blocks(int fd, uint64_t *bytes, Error **errp)
+{
+    RAMBlock *rb;
+
+    RCU_READ_LOCK_GUARD();
+    RAMBLOCK_FOREACH_MIGRATABLE(rb) {
+        const char *name = qemu_ram_get_idstr(rb);
+        uint32_t nlen = cpu_to_le32(strlen(name));
+        uint64_t used = qemu_ram_get_used_length(rb);
+        uint64_t ule = cpu_to_le64(used);
+
+        if (qemu_ram_is_shared(rb)) {
+            continue;
+        }
+        if (!bennu_write(fd, &nlen, sizeof(nlen), "block name length", errp) ||
+            !bennu_write(fd, name, strlen(name), "block name", errp) ||
+            !bennu_write(fd, &ule, sizeof(ule), "block length", errp) ||
+            !bennu_write(fd, qemu_ram_get_host_addr(rb), used, name, errp)) {
+            return false;
+        }
+        physical_memory_test_and_clear_dirty(rb->offset, used,
+                                             DIRTY_MEMORY_MIGRATION, NULL);
+        *bytes += sizeof(nlen) + strlen(name) + sizeof(ule) + used;
+    }
+    return true;
+}
+
+/*
+ * After the dirty sync: fail, naming the block and offset, if a non-shared
+ * (read-only) block has a page written since it was shipped.  Nothing is
+ * cleared, so a retried cut fails the same way.
+ */
+static bool bennu_check_blocks(Error **errp)
+{
+    size_t psize = qemu_target_page_size();
+    RAMBlock *rb;
+    uint64_t off;
+
+    RCU_READ_LOCK_GUARD();
+    RAMBLOCK_FOREACH_MIGRATABLE(rb) {
+        if (qemu_ram_is_shared(rb)) {
+            continue;
+        }
+        for (off = 0; off < qemu_ram_get_used_length(rb); off += psize) {
+            if (physical_memory_get_dirty_flag(rb->offset + off,
+                                               DIRTY_MEMORY_MIGRATION)) {
+                error_setg(errp, "x-bennu-cut: read-only RAM block '%s' was "
+                           "written at +0x%" PRIx64 " after it was shipped",
+                           qemu_ram_get_idstr(rb), off);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_skip_zero, bool skip_zero,
                           bool has_plant_clear_page, uint64_t plant_clear_page,
                           bool has_plant_fail_after_clear,
                           bool plant_fail_after_clear,
+                          bool has_blocks, bool blocks,
                           Error **errp)
 {
     size_t psize = qemu_target_page_size();
@@ -157,6 +231,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
     BennuCut *ret = NULL;
     RAMBlock *rb;
     uint64_t npages, i, t0, t1, t2;
+    uint64_t blocks_bytes = 0;
     uint8_t *host;
     int fd = -1;
 
@@ -200,6 +275,14 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
     }
     t1 = get_clock_realtime();
     memory_global_dirty_log_sync(true);
+    if (!blocks && !bennu_blocks_shipped) {
+        error_setg(errp, "x-bennu-cut: the non-shared RAM blocks were not "
+                   "shipped yet (blocks)");
+        goto out;
+    }
+    if (!blocks && !bennu_check_blocks(errp)) {
+        goto out;
+    }
     npages = qemu_ram_get_used_length(rb) / psize;
     snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0,
                                                     npages * psize,
@@ -252,11 +335,16 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
             goto fail;
         }
     }
+    if (blocks && !bennu_write_blocks(fd, &blocks_bytes, errp)) {
+        goto fail;
+    }
     if (!bennu_write(fd, dev->data, dev->len, "device state", errp)) {
         goto fail;
     }
+    bennu_blocks_shipped |= blocks;
     ret->pages = idx->len;
     ret->blob = dev->len;
+    ret->blocks = blocks_bytes;
     ret->ram_block = g_strdup(qemu_ram_get_idstr(rb));
     ret->save_us = (t1 - t0) / 1000;
     ret->sync_us = (t2 - t1) / 1000;
@@ -273,4 +361,74 @@ out:
         close(fd);
     }
     return ret;
+}
+
+void qmp_x_bennu_load_blocks(const char *filename, Error **errp)
+{
+    g_autofree char *buf = NULL;
+    g_autoptr(GError) gerr = NULL;
+    gsize len, pos = 0;
+    unsigned loaded = 0, want = 0;
+    RAMBlock *rb;
+
+    if (runstate_is_running()) {
+        error_setg(errp, "x-bennu-load-blocks: the VM must be stopped");
+        return;
+    }
+    if (!g_file_get_contents(filename, &buf, &len, &gerr)) {
+        error_setg(errp, "x-bennu-load-blocks: %s", gerr->message);
+        return;
+    }
+    while (pos < len) {
+        g_autofree char *name = NULL;
+        uint32_t nlen;
+        uint64_t used;
+
+        if (len - pos < sizeof(nlen)) {
+            goto truncated;
+        }
+        memcpy(&nlen, buf + pos, sizeof(nlen));
+        nlen = le32_to_cpu(nlen);
+        pos += sizeof(nlen);
+        if (nlen == 0 || len - pos < nlen + (uint64_t)sizeof(used)) {
+            goto truncated;
+        }
+        name = g_strndup(buf + pos, nlen);
+        pos += nlen;
+        memcpy(&used, buf + pos, sizeof(used));
+        used = le64_to_cpu(used);
+        pos += sizeof(used);
+        if (len - pos < used) {
+            goto truncated;
+        }
+        rb = qemu_ram_block_by_name(name);
+        if (!rb || qemu_ram_is_shared(rb)) {
+            error_setg(errp, "x-bennu-load-blocks: no non-shared RAM block "
+                       "'%s' here", name);
+            return;
+        }
+        if (qemu_ram_get_used_length(rb) != used) {
+            error_setg(errp, "x-bennu-load-blocks: RAM block '%s' is 0x%"
+                       PRIx64 " bytes here, 0x%" PRIx64 " in the file", name,
+                       (uint64_t)qemu_ram_get_used_length(rb), used);
+            return;
+        }
+        memcpy(qemu_ram_get_host_addr(rb), buf + pos, used);
+        pos += used;
+        loaded++;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        RAMBLOCK_FOREACH_MIGRATABLE(rb) {
+            want += !qemu_ram_is_shared(rb);
+        }
+    }
+    if (loaded != want) {
+        error_setg(errp, "x-bennu-load-blocks: %u block(s) in %s, %u "
+                   "non-shared RAM block(s) here", loaded, filename, want);
+    }
+    return;
+
+truncated:
+    error_setg(errp, "x-bennu-load-blocks: %s is truncated at byte %zu",
+               filename, (size_t)pos);
 }

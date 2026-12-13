@@ -1567,6 +1567,9 @@
 #
 # @blob: bytes of device state written after the pages
 #
+# @blocks: bytes of non-shared RAM blocks, written between the pages
+#     and the device state (0 without @blocks)
+#
 # @ram-block: the shared RAM block the pages belong to
 #
 # @dirty: pages reported dirty (written, zero-skipped or planted away)
@@ -1583,7 +1586,8 @@
 # Since: 11.1
 ##
 { 'struct': 'BennuCut',
-  'data': { 'pages': 'uint64', 'blob': 'uint64', 'ram-block': 'str',
+  'data': { 'pages': 'uint64', 'blob': 'uint64', 'blocks': 'uint64',
+            'ram-block': 'str',
             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
             'copy-us': 'uint64', '*plant-cleared': 'bool' } }
 
@@ -1610,6 +1614,10 @@
 # @plant-fail-after-clear: fault for tests: fail right after the dirty
 #     bitmap was snapshotted and cleared
 #
+# @blocks: also write every non-shared (read-only) RAM block, by name,
+#     and clear its dirty bits; required on the first cut.  Without it
+#     a dirty bit in such a block fails the cut.
+#
 # Features:
 #
 # @unstable: This command is experimental.
@@ -1619,8 +1627,28 @@
 { 'command': 'x-bennu-cut',
   'data': { 'filename': 'str', '*skip-zero': 'bool',
             '*plant-clear-page': 'uint64',
-            '*plant-fail-after-clear': 'bool' },
+            '*plant-fail-after-clear': 'bool', '*blocks': 'bool' },
   'returns': 'BennuCut',
+  'features': [ 'unstable' ] }
+
+##
+# @x-bennu-load-blocks:
+#
+# On a stopped standby (started with -incoming), copy the non-shared
+# RAM blocks that `x-bennu-cut` wrote with @blocks into the blocks of
+# the same names.  Every non-shared block must be in the file, with
+# the same length.
+#
+# @filename: the blocks section of a cut, alone
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-load-blocks',
+  'data': { 'filename': 'str' },
   'features': [ 'unstable' ] }
 
 ##
