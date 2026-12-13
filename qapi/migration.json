@@ -1559,6 +1559,65 @@
   'data': {'filename': 'str', '*live':'bool' } }
 
 ##
+# @BennuCut:
+#
+# Result of `x-bennu-cut`.
+#
+# @pages: pages written to the file
+#
+# @blob: bytes of device state written after the pages
+#
+# @ram-block: the shared RAM block the pages belong to
+#
+# @dirty: pages reported dirty (written, zero-skipped or planted away)
+#
+# @save-us: device state save, microseconds
+#
+# @sync-us: final dirty sync and bitmap snapshot, microseconds
+#
+# @copy-us: page and device state copy to the file, microseconds
+#
+# @plant-cleared: with @plant-clear-page: whether that page was dirty
+#     (and its bit dropped)
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuCut',
+  'data': { 'pages': 'uint64', 'blob': 'uint64', 'ram-block': 'str',
+            'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
+            'copy-us': 'uint64', '*plant-cleared': 'bool' } }
+
+##
+# @x-bennu-cut:
+#
+# Checkpoint cut of a stopped VM whose guest RAM is one shared
+# memory-backend-file: device state, then the final dirty sync, then
+# the RAM pages dirtied since the previous cut (the first cut: all),
+# written to @filename (see migration/bennu.c for the layout).  Starts
+# dirty tracking on first use; it is never stopped.  Any error after
+# the bitmap was cleared loses dirty pages: treat it as fatal.
+#
+# @filename: output file, created or truncated
+#
+# @skip-zero: leave out all-zero pages (only right when the receiver
+#     starts from zeroed RAM, i.e. on the first cut)
+#
+# @plant-clear-page: planted bug for tests: drop the dirty bit of the
+#     page at this byte offset in the RAM block before the copy
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-cut',
+  'data': { 'filename': 'str', '*skip-zero': 'bool',
+            '*plant-clear-page': 'uint64' },
+  'returns': 'BennuCut',
+  'features': [ 'unstable' ] }
+
+##
 # @xen-set-global-dirty-log:
 #
 # Enable or disable the global dirty log mode.

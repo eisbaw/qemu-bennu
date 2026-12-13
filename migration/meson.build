@@ -32,6 +32,7 @@ system_ss.add(files(
   'options.c',
   'postcopy-ram.c',
   'ram.c',
+  'bennu.c',
   'savevm.c',
   'socket.c',
   'tls.c',
