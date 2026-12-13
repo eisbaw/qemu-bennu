@@ -48,6 +48,13 @@ struct KVMClockState {
      * reliable KVM_GET_CLOCK */
     bool clock_is_reliable;
 
+    /*
+     * whether 'clock' was loaded by an incoming migration and the VM has
+     * not run since: it is the source's clock, which the next run must
+     * set, so a save in between must not re-read it from KVM
+     */
+    bool clock_loaded;
+
     NotifierWithReturn kvmclock_vcpufd_change_notifier;
     NotifierWithReturn kvmclock_vmfd_change_notifier;
 };
@@ -188,6 +195,7 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
         }
 
         s->clock_valid = false;
+        s->clock_loaded = false;
 
         data.clock = s->clock;
         ret = kvm_vm_ioctl(kvm_state, KVM_SET_CLOCK, &data);
@@ -312,6 +320,15 @@ static int kvmclock_pre_load(void *opaque)
     return 0;
 }
 
+static int kvmclock_post_load(void *opaque, int version_id)
+{
+    KVMClockState *s = opaque;
+
+    s->clock_loaded = true;
+
+    return 0;
+}
+
 /*
  * When migrating a running guest, read the clock just
  * before migration, so that the guest clock counts
@@ -330,7 +347,7 @@ static int kvmclock_pre_save(void *opaque)
 {
     KVMClockState *s = opaque;
 
-    if (!s->runstate_paused) {
+    if (!s->runstate_paused && !s->clock_loaded) {
         kvm_update_clock(s);
     }
 
@@ -342,6 +359,7 @@ static const VMStateDescription kvmclock_vmsd = {
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_load = kvmclock_pre_load,
+    .post_load = kvmclock_post_load,
     .pre_save = kvmclock_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(clock, KVMClockState),
