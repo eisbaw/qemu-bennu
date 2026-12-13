@@ -1583,13 +1583,18 @@
 # @plant-cleared: with @plant-clear-page: whether that page was dirty
 #     (and its bit dropped)
 #
+# @queue-epoch: with a `filter-bennu` output gate: the epoch this cut
+#     closed (packets the guest sends from now on are tagged with the
+#     next one)
+#
 # Since: 11.1
 ##
 { 'struct': 'BennuCut',
   'data': { 'pages': 'uint64', 'blob': 'uint64', 'blocks': 'uint64',
             'ram-block': 'str',
             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
-            'copy-us': 'uint64', '*plant-cleared': 'bool' } }
+            'copy-us': 'uint64', '*plant-cleared': 'bool',
+            '*queue-epoch': 'uint64' } }
 
 ##
 # @x-bennu-cut:

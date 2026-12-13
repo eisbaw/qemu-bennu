@@ -464,6 +464,26 @@
                                'features': [ 'unstable' ] } } }
 
 ##
+# @FilterBennuProperties:
+#
+# Properties for filter-bennu objects: the output gate of a
+# continuously checkpointing primary (see `x-bennu-release`).
+#
+# @x-plant-passthrough: planted bug for tests: hold nothing
+#     (default: false)
+#
+# Features:
+#
+# @unstable: Member @x-plant-passthrough is experimental.
+#
+# Since: 11.1
+##
+{ 'struct': 'FilterBennuProperties',
+  'base': 'NetfilterProperties',
+  'data': { '*x-plant-passthrough': { 'type': 'bool',
+                                      'features': [ 'unstable' ] } } }
+
+##
 # @FilterMirrorProperties:
 #
 # Properties for filter-mirror objects.
@@ -1288,6 +1308,8 @@
     'filter-dump',
     'filter-mirror',
     'filter-redirector',
+    { 'name': 'filter-bennu',
+      'features': [ 'unstable' ] },
     'filter-replay',
     'filter-rewriter',
     { 'name': 'igvm-cfg',
@@ -1368,6 +1390,7 @@
       'filter-dump':                'FilterDumpProperties',
       'filter-mirror':              'FilterMirrorProperties',
       'filter-redirector':          'FilterRedirectorProperties',
+      'filter-bennu':               'FilterBennuProperties',
       'filter-replay':              'NetfilterProperties',
       'filter-rewriter':            'FilterRewriterProperties',
       'igvm-cfg':                   { 'type': 'IgvmCfgProperties',

@@ -42,6 +42,7 @@
 #include "migration/blocker.h"
 #include "migration/global_state.h"
 #include "migration/misc.h"
+#include "net/filter-bennu.h"
 #include "ram.h"
 #include "migration.h"
 #include "qemu-file.h"
@@ -349,6 +350,8 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
     ret->save_us = (t1 - t0) / 1000;
     ret->sync_us = (t2 - t1) / 1000;
     ret->copy_us = (get_clock_realtime() - t2) / 1000;
+    /* Last, once nothing can fail: a retried cut closes the epoch once. */
+    ret->has_queue_epoch = filter_bennu_cut(&ret->queue_epoch);
     goto out;
 
 fail:

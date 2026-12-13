@@ -1261,3 +1261,99 @@
 ##
 { 'event': 'NETDEV_VHOST_USER_DISCONNECTED',
   'data': { 'netdev-id': 'str' } }
+
+##
+# @BennuQueue:
+#
+# State of the `filter-bennu` output gate, summed over its filters.
+#
+# @epoch: the filling epoch: packets the guest sends now are tagged
+#     with it
+#
+# @released: every epoch at or below this may leave
+#
+# @filters: number of filter-bennu objects
+#
+# @held-packets: packets held, all epochs
+#
+# @held-bytes: bytes held, all epochs
+#
+# @filling-packets: of those, packets of the filling epoch
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuQueue',
+  'data': { 'epoch': 'uint64', 'released': 'uint64', 'filters': 'uint64',
+            'held-packets': 'uint64', 'held-bytes': 'uint64',
+            'filling-packets': 'uint64' } }
+
+##
+# @x-bennu-queue:
+#
+# Report the state of the `filter-bennu` output gate.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-queue',
+  'returns': 'BennuQueue',
+  'features': [ 'unstable' ] }
+
+##
+# @BennuRelease:
+#
+# Result of `x-bennu-release`.
+#
+# @packets: packets that left the gate
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuRelease', 'data': { 'packets': 'uint64' } }
+
+##
+# @x-bennu-release:
+#
+# Let every packet that `filter-bennu` holds for an epoch at or below
+# @epoch leave, in the order the guest sent them.  @epoch must be
+# closed (`x-bennu-cut` closes the filling epoch).  Releasing an epoch
+# that already left is a no-op.
+#
+# @epoch: the epoch the standby acknowledged
+#
+# @plant-ahead: planted bug for tests: release @epoch + 1 too, the
+#     filling epoch: the packets of it held now leave before any cut
+#     holds the state that produced them
+#
+# Returns: the number of packets that left (@packets)
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-release',
+  'data': { 'epoch': 'uint64', '*plant-ahead': 'bool' },
+  'returns': 'BennuRelease',
+  'features': [ 'unstable' ] }
+
+##
+# @X_BENNU_OUTPUT_HELD:
+#
+# Emitted when `filter-bennu` holds the first packet of an epoch: the
+# guest produced output that waits for a checkpoint.  Once per epoch.
+#
+# @epoch: the epoch the packet belongs to
+#
+# Features:
+#
+# @unstable: This event is experimental.
+#
+# Since: 11.1
+##
+{ 'event': 'X_BENNU_OUTPUT_HELD',
+  'data': { 'epoch': 'uint64' },
+  'features': [ 'unstable' ] }
