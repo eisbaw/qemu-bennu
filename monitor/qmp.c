@@ -216,17 +216,18 @@ static void monitor_qmp_cleanup_queue_and_resume(MonitorQMP *mon)
 
     /*
      * Same condition as in monitor_qmp_dispatcher_co(), but before
-     * removing an element from the queue (hence no `- 1`).
-     * Also, the queue should not be empty either, otherwise the
-     * monitor hasn't been suspended yet (or was already resumed).
+     * removing an element from the queue (hence no `- 1`).  With OOB
+     * disabled every queued request holds one suspend (one read may
+     * queue several, see monitor_qmp_can_read()); with OOB a full
+     * queue holds one.
      */
-    bool need_resume = (!qmp_oob_enabled(mon) ||
-        mon->qmp_requests->length == QMP_REQ_QUEUE_LEN_MAX)
-        && !g_queue_is_empty(mon->qmp_requests);
+    unsigned need_resume = !qmp_oob_enabled(mon) ?
+        g_queue_get_length(mon->qmp_requests) :
+        mon->qmp_requests->length == QMP_REQ_QUEUE_LEN_MAX;
 
     monitor_qmp_cleanup_req_queue_locked(mon);
 
-    if (need_resume) {
+    while (need_resume--) {
         /*
          * handle_qmp_command() suspended the monitor because the
          * request queue filled up, to be resumed when the queue has
@@ -519,8 +520,9 @@ static void handle_qmp_command(void *opaque, QObject *req, Error *err)
          * Suspend the monitor when we can't queue more requests after
          * this one.  Dequeuing in monitor_qmp_dispatcher_co() or
          * monitor_qmp_cleanup_queue_and_resume() will resume it.
-         * Note that when OOB is disabled, we queue at most one command,
-         * for backward compatibility.
+         * Note that when OOB is disabled, we execute one command at a
+         * time, for backward compatibility: each queued one holds a
+         * suspend until it has run.
          */
         if (!qmp_oob_enabled(mon) ||
             mon->qmp_requests->length == QMP_REQ_QUEUE_LEN_MAX - 1) {
@@ -534,12 +536,37 @@ static void handle_qmp_command(void *opaque, QObject *req, Error *err)
          */
         trace_monitor_qmp_in_band_enqueue(req_obj, mon,
                                           mon->qmp_requests->length);
-        assert(mon->qmp_requests->length < QMP_REQ_QUEUE_LEN_MAX);
+        assert(!qmp_oob_enabled(mon) ||
+               mon->qmp_requests->length < QMP_REQ_QUEUE_LEN_MAX);
         g_queue_push_tail(mon->qmp_requests, req_obj);
     }
 
     /* Kick the dispatcher routine */
     qmp_dispatcher_co_wake();
+}
+
+/*
+ * With OOB enabled the monitor may have to suspend right after a
+ * command, before the next is parsed, so input is taken a byte at a
+ * time.  Without OOB, once capabilities are negotiated (so a pipelined
+ * command never meets the wrong mode), a whole read is parsed at once:
+ * each command it completes is queued holding one suspend until it has
+ * run, so commands still run one at a time and in order.  A byte at a
+ * time costs a poll, a recvmsg and a wakeup per byte: milliseconds per
+ * command on a busy host.
+ */
+static int monitor_qmp_can_read(void *opaque)
+{
+    MonitorQMP *mon = opaque;
+
+    if (!monitor_can_read(opaque)) {
+        return 0;
+    }
+    if (qmp_oob_enabled(mon) ||
+        mon->commands == &qmp_cap_negotiation_commands) {
+        return 1;
+    }
+    return 4096;
 }
 
 static void monitor_qmp_read(void *opaque, const uint8_t *buf, int size)
@@ -680,7 +707,7 @@ static void monitor_qmp_setup_handlers_bh(void *opaque)
     assert(monitor_requires_iothread(MONITOR(mon)));
     context = iothread_get_g_main_context(mon_iothread);
     assert(context);
-    qemu_chr_fe_set_handlers(&mon->parent_obj.chr, monitor_can_read,
+    qemu_chr_fe_set_handlers(&mon->parent_obj.chr, monitor_qmp_can_read,
                              monitor_qmp_read, monitor_qmp_event,
                              NULL, &mon->parent_obj, context, true);
     monitor_list_append(&mon->parent_obj);
@@ -737,7 +764,7 @@ static void monitor_qmp_complete(UserCreatable *uc, Error **errp)
                                 monitor_qmp_setup_handlers_bh, mon);
         /* The bottom half will add @mon to @mon_list */
     } else {
-        qemu_chr_fe_set_handlers(&mon->parent_obj.chr, monitor_can_read,
+        qemu_chr_fe_set_handlers(&mon->parent_obj.chr, monitor_qmp_can_read,
                                  monitor_qmp_read, monitor_qmp_event,
                                  NULL, &mon->parent_obj, NULL, true);
         monitor_list_append(&mon->parent_obj);
