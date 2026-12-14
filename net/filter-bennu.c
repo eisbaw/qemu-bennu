@@ -8,8 +8,16 @@
  * filling epoch while the VM is stopped, so a packet's epoch is the
  * checkpoint whose state produced it.  Once the standby acknowledges
  * epoch E, x-bennu-release lets every packet of an epoch at or below E
- * leave, in the order the guest sent them.  Nothing is ever dropped: a
- * packet leaves on a release or is held for good.
+ * leave, in the order the guest sent them.  This filter never drops a
+ * held packet: it is released or held for good.  A release passes it on
+ * without sent_cb, so a peer queue that is full (net/queue.c, nq_maxlen)
+ * drops it uncounted.
+ *
+ * Bounded by tail drop: a packet that would take the bytes held above
+ * max-held-bytes is dropped on arrival and counted (x-bennu-queue).  A
+ * dropped packet never leaves, so output commit holds; the guest's
+ * transport recovers it as loss (TCP retransmits; a tunnel such as
+ * WireGuard carries TCP inside UDP).  No backpressure on the guest.
  *
  * The first packet held for an epoch emits X_BENNU_OUTPUT_HELD, the
  * trigger of a cut on output; x-bennu-queue reports what is held (the
@@ -20,8 +28,8 @@
  * the standby that loads a checkpoint has no gate.
  *
  * Attach it to the guest's netdev with queue=rx: for a netdev, rx is
- * what it receives from the guest's NIC.  Not bounded, no backpressure
- * on the guest (sent_cb is not kept).
+ * what it receives from the guest's NIC.  sent_cb is never kept: the
+ * sender counts every packet sent, held or dropped.
  */
 
 #include "qemu/osdep.h"
@@ -32,14 +40,23 @@
 #include "qemu/bswap.h"
 #include "standard-headers/linux/virtio_net.h"
 #include "qemu/iov.h"
+#include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/queue.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-net.h"
 #include "qapi/qapi-events-net.h"
+#include "qapi/visitor.h"
 #include "qom/object.h"
 
 #define TYPE_FILTER_BENNU "filter-bennu"
+
+/*
+ * Default max-held-bytes: room for an epoch in flight and one filling at
+ * about 1 Gbit/s of guest output with a 15 ms hold, with margin; the same
+ * size the rig gives sch_plug.
+ */
+#define FILTER_BENNU_MAX_HELD_BYTES (4 * MiB)
 
 OBJECT_DECLARE_SIMPLE_TYPE(FilterBennuState, FILTER_BENNU)
 
@@ -59,6 +76,10 @@ struct FilterBennuState {
     QTAILQ_HEAD(, BennuPacket) held;
     uint64_t held_packets;
     uint64_t held_bytes;
+    /* Tail drop: a packet that would take held_bytes above this. */
+    uint64_t max_held_bytes;
+    uint64_t dropped_packets;
+    uint64_t dropped_bytes;
     bool listed;
     /* Planted bug for tests: hold nothing. */
     bool plant_passthrough;
@@ -86,6 +107,12 @@ static ssize_t filter_bennu_receive_iov(NetFilterState *nf,
 
     if (s->plant_passthrough) {
         return 0;
+    }
+    if (s->held_bytes + size > s->max_held_bytes) {
+        /* Tail drop: taken and never sent, like a lost frame. */
+        s->dropped_packets++;
+        s->dropped_bytes += size;
+        return size;
     }
     p = g_malloc(sizeof(*p) + size);
     p->sender = sender;
@@ -120,7 +147,10 @@ static uint64_t filter_bennu_flush(FilterBennuState *s)
         QTAILQ_REMOVE(&s->held, p, next);
         s->held_packets--;
         s->held_bytes -= p->size;
-        /* Queued by the receiver if it cannot take it now; never dropped. */
+        /*
+         * Queued by the receiver if it cannot take it now; dropped
+         * uncounted if that queue is full (no sent_cb).
+         */
         qemu_netfilter_pass_to_next(p->sender, p->flags, &iov, 1, nf);
         g_free(p);
         sent++;
@@ -221,6 +251,9 @@ BennuQueue *qmp_x_bennu_queue(Error **errp)
         q->filters++;
         q->held_packets += s->held_packets;
         q->held_bytes += s->held_bytes;
+        q->dropped_packets += s->dropped_packets;
+        q->dropped_bytes += s->dropped_bytes;
+        q->max_held_bytes += s->max_held_bytes;
         QTAILQ_FOREACH_REVERSE(p, &s->held, next) {
             if (p->epoch != bennu_epoch) {
                 break;
@@ -287,6 +320,37 @@ static void filter_bennu_set_passthrough(Object *obj, bool value,
     FILTER_BENNU(obj)->plant_passthrough = value;
 }
 
+static void filter_bennu_get_max_held_bytes(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    uint64_t value = FILTER_BENNU(obj)->max_held_bytes;
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void filter_bennu_set_max_held_bytes(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+    if (!value) {
+        error_setg(errp, "Property '%s.%s' requires a positive value",
+                   object_get_typename(obj), name);
+        return;
+    }
+    FILTER_BENNU(obj)->max_held_bytes = value;
+}
+
+static void filter_bennu_init(Object *obj)
+{
+    FILTER_BENNU(obj)->max_held_bytes = FILTER_BENNU_MAX_HELD_BYTES;
+}
+
 static void filter_bennu_class_init(ObjectClass *oc, const void *data)
 {
     NetFilterClass *nfc = NETFILTER_CLASS(oc);
@@ -294,6 +358,9 @@ static void filter_bennu_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "x-plant-passthrough",
                                    filter_bennu_get_passthrough,
                                    filter_bennu_set_passthrough);
+    object_class_property_add(oc, "max-held-bytes", "uint64",
+                              filter_bennu_get_max_held_bytes,
+                              filter_bennu_set_max_held_bytes, NULL, NULL);
     nfc->setup = filter_bennu_setup;
     nfc->cleanup = filter_bennu_cleanup;
     nfc->receive_iov = filter_bennu_receive_iov;
@@ -304,6 +371,7 @@ static const TypeInfo filter_bennu_info = {
     .name = TYPE_FILTER_BENNU,
     .parent = TYPE_NETFILTER,
     .class_init = filter_bennu_class_init,
+    .instance_init = filter_bennu_init,
     .instance_size = sizeof(FilterBennuState),
 };
 

@@ -469,6 +469,10 @@
 # Properties for filter-bennu objects: the output gate of a
 # continuously checkpointing primary (see `x-bennu-release`).
 #
+# @max-held-bytes: tail drop: a packet that would take the bytes
+#     held above this is dropped and counted in `x-bennu-queue`
+#     (default: 4 MiB)
+#
 # @x-plant-passthrough: planted bug for tests: hold nothing
 #     (default: false)
 #
@@ -480,7 +484,8 @@
 ##
 { 'struct': 'FilterBennuProperties',
   'base': 'NetfilterProperties',
-  'data': { '*x-plant-passthrough': { 'type': 'bool',
+  'data': { '*max-held-bytes': 'uint64',
+            '*x-plant-passthrough': { 'type': 'bool',
                                       'features': [ 'unstable' ] } } }
 
 ##

@@ -1280,12 +1280,20 @@
 #
 # @filling-packets: of those, packets of the filling epoch
 #
+# @max-held-bytes: the tail-drop bound (summed, like the rest)
+#
+# @dropped-packets: packets dropped on arrival above the bound, since
+#     the filter was created
+#
+# @dropped-bytes: their bytes
+#
 # Since: 11.1
 ##
 { 'struct': 'BennuQueue',
   'data': { 'epoch': 'uint64', 'released': 'uint64', 'filters': 'uint64',
             'held-packets': 'uint64', 'held-bytes': 'uint64',
-            'filling-packets': 'uint64' } }
+            'filling-packets': 'uint64', 'max-held-bytes': 'uint64',
+            'dropped-packets': 'uint64', 'dropped-bytes': 'uint64' } }
 
 ##
 # @x-bennu-queue:
