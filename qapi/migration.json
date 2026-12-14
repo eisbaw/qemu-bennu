@@ -1596,15 +1596,33 @@
 # @cont-t: with @resume: when the VM was resumed, host realtime
 #     nanoseconds
 #
+# @cpusync-us: of @save-us, reading the vCPU registers
+#     (cpu_synchronize_all_states), microseconds
+#
+# @entry-t: with @resume: when the command handler was entered (the
+#     monitor's read and dispatch are over), host realtime nanoseconds
+#
+# @paused-t: with @resume: when the vCPUs had paused (the first
+#     run-state notifier of the stop), host realtime nanoseconds
+#
+# @notified-t: with @resume: when the run-state notifiers of the
+#     resume had run (the last one), host realtime nanoseconds
+#
+# @started-t: with @resume: when the vCPUs were told to run again,
+#     host realtime nanoseconds
+#
 # Since: 11.1
 ##
 { 'struct': 'BennuCut',
   'data': { 'pages': 'uint64', 'blob': 'uint64', 'blocks': 'uint64',
             'frames': 'uint64', 'ram-block': 'str',
             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
-            'copy-us': 'uint64', '*plant-cleared': 'bool',
+            'copy-us': 'uint64', 'cpusync-us': 'uint64',
+            '*plant-cleared': 'bool',
             '*queue-epoch': 'uint64', '*stopped-t': 'uint64',
-            '*cont-t': 'uint64' } }
+            '*cont-t': 'uint64', '*entry-t': 'uint64',
+            '*paused-t': 'uint64', '*notified-t': 'uint64',
+            '*started-t': 'uint64' } }
 
 ##
 # @x-bennu-cut:

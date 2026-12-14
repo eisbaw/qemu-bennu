@@ -49,6 +49,7 @@
 #include "system/physmem.h"
 #include "system/ramblock.h"
 #include "system/ramlist.h"
+#include "system/cpus.h"
 #include "system/runstate.h"
 #include "migration/blocker.h"
 #include "migration/global_state.h"
@@ -113,12 +114,18 @@ static RAMBlock *bennu_shared_block(Error **errp)
  * Without @vmdesc the JSON description is left out: a load does not need
  * it (it reports its absence and goes on), only stream parsers do.
  */
-static GByteArray *bennu_save_devices(bool vmdesc, Error **errp)
+static GByteArray *bennu_save_devices(bool vmdesc, uint64_t *cpusync_us,
+                                      Error **errp)
 {
     MigrationState *ms = migrate_get_current();
     QIOChannelBuffer *bioc = qio_channel_buffer_new(1 << 20);
     QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
     GByteArray *out = NULL;
+    uint64_t t0 = get_clock_realtime();
+
+    /* The save syncs too; done first here only to time it on its own. */
+    cpu_synchronize_all_states();
+    *cpusync_us = (get_clock_realtime() - t0) / 1000;
 
     /* The savevm helpers write the vmdesc through the migration state. */
     ms->vmdesc = vmdesc ? json_writer_new(false) : NULL;
@@ -330,7 +337,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     RAMBlock *rb;
     const unsigned long *bits;
     uint64_t npages, i, w, t0, t1, t2;
-    uint64_t blocks_bytes = 0;
+    uint64_t blocks_bytes = 0, cpusync_us = 0;
     uint8_t *host;
     int fd = -1;
 
@@ -360,7 +367,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     }
 
     t0 = get_clock_realtime();
-    dev = bennu_save_devices(vmdesc, errp);
+    dev = bennu_save_devices(vmdesc, &cpusync_us, errp);
     if (!dev) {
         goto out;
     }
@@ -466,6 +473,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     ret->frames = held ? held->len : 0;
     ret->ram_block = g_strdup(qemu_ram_get_idstr(rb));
     ret->save_us = (t1 - t0) / 1000;
+    ret->cpusync_us = cpusync_us;
     ret->sync_us = (t2 - t1) / 1000;
     ret->copy_us = (get_clock_realtime() - t2) / 1000;
     if (bennu_countdown) {
@@ -487,6 +495,19 @@ out:
     return ret;
 }
 
+/*
+ * When the last run-state change reached its notifiers, for the pause
+ * split of a resume cut.  Registered with the highest priority, so it
+ * runs first on a stop (right after the vCPUs paused) and last on a
+ * resume (right before they are told to run).
+ */
+static uint64_t bennu_state_t;
+
+static void bennu_stamp_state(void *opaque, bool running, RunState state)
+{
+    bennu_state_t = get_clock_realtime();
+}
+
 BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_skip_zero, bool skip_zero,
                           bool has_plant_clear_page, uint64_t plant_clear_page,
@@ -498,18 +519,25 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_frames, bool frames,
                           Error **errp)
 {
+    static VMChangeStateEntry *stamps;
+    uint64_t entry_t = get_clock_realtime();
+    uint64_t stopped_t = 0, paused_t;
     BennuCut *ret;
-    uint64_t stopped_t = 0;
 
     if (resume != runstate_is_running()) {
         error_setg(errp, "x-bennu-cut: the VM must be %s",
                    resume ? "running (resume)" : "stopped");
         return NULL;
     }
+    if (!stamps) {
+        stamps = qemu_add_vm_change_state_handler_prio(bennu_stamp_state,
+                                                       NULL, INT_MAX);
+    }
     if (resume) {
         vm_stop(RUN_STATE_PAUSED);
         stopped_t = get_clock_realtime();
     }
+    paused_t = bennu_state_t;
     ret = bennu_cut(filename, skip_zero, has_plant_clear_page,
                     plant_clear_page, plant_fail_after_clear, blocks,
                     !has_vmdesc || vmdesc, frames, errp);
@@ -520,6 +548,14 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         ret->has_cont_t = true;
         ret->cont_t = get_clock_realtime();
         vm_start();
+        ret->has_started_t = true;
+        ret->started_t = get_clock_realtime();
+        ret->has_entry_t = true;
+        ret->entry_t = entry_t;
+        ret->has_paused_t = true;
+        ret->paused_t = paused_t;
+        ret->has_notified_t = true;
+        ret->notified_t = bennu_state_t;
     }
     return ret;
 }
