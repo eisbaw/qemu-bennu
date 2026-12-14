@@ -76,6 +76,12 @@ static bool bennu_tracking;
 static uint8_t *bennu_countdown;
 static uint64_t bennu_countdown_pages;
 /*
+ * The pages the last successful cut carried, a bit per page of the
+ * shared block (NULL before the first cut).  Until the standby committed
+ * that cut, they may differ from its generation: x-bennu-dirty adds them.
+ */
+static unsigned long *bennu_last_cut;
+/*
  * Held while tracking: a stock migration or snapshot would end with
  * memory_global_dirty_log_stop() and silently blind every later cut.
  */
@@ -358,6 +364,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
     g_autoptr(GArray) iov = g_array_new(false, false, sizeof(struct iovec));
     g_autofree DirtyBitmapSnapshot *snap = NULL;
+    g_autofree unsigned long *carried = NULL;
     g_autoptr(GByteArray) dev = NULL;
     g_autoptr(GByteArray) held = NULL;
     BennuCut *ret = NULL;
@@ -412,10 +419,13 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
 
     ret = g_new0(BennuCut, 1);
     host = qemu_ram_get_host_addr(rb);
+    carried = g_new(unsigned long, npages / BITS_PER_LONG);
     /* A word at a time: the dirty pages are few, the block's pages many. */
     bits = physical_memory_snapshot_bitmap(snap, rb->offset);
     for (w = 0; w < npages / BITS_PER_LONG; w++) {
         unsigned long word = bits[w] | bennu_countdown_word(w);
+
+        carried[w] = word;
 
         while (word) {
             uint64_t le;
@@ -496,6 +506,8 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (bennu_countdown) {
         memset(bennu_countdown, 0, bennu_countdown_pages);
     }
+    g_free(bennu_last_cut);
+    bennu_last_cut = g_steal_pointer(&carried);
     /* Last, once nothing can fail: a retried cut closes the epoch once. */
     ret->has_queue_epoch = filter_bennu_cut(&ret->queue_epoch);
     goto out;
@@ -748,6 +760,86 @@ BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
     ret->pages = idx->len;
     ret->sync_us = (t1 - t0) / 1000;
     ret->scan_us = (get_clock_realtime() - t1) / 1000;
+    return ret;
+}
+
+/*
+ * On a stopped VM after a cut: every page that may differ from the
+ * generation its standby holds, i.e. dirty since the last cut or carried
+ * by it (the standby may not have committed it).  Nothing is cleared.
+ * Covers one cut in flight; pre-ship rounds hand out pages that no set
+ * here records, so they are refused.  Without @last_cut the set is the
+ * dirty bitmap alone, which misses a cut the standby never committed
+ * (the rejoin falsifier's negative control).
+ */
+BennuDirty *qmp_x_bennu_dirty(const char *filename,
+                              bool has_last_cut, bool last_cut,
+                              Error **errp)
+{
+    bool with_last = !has_last_cut || last_cut;
+    size_t psize = qemu_target_page_size();
+    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
+    g_autofree DirtyBitmapSnapshot *snap = NULL;
+    BennuDirty *ret;
+    RAMBlock *rb;
+    const unsigned long *bits;
+    uint64_t npages, w, dirty = 0, last = 0;
+    bool ok;
+    int fd;
+
+    if (runstate_is_running()) {
+        error_setg(errp, "x-bennu-dirty: the VM must be stopped");
+        return NULL;
+    }
+    if (!bennu_last_cut) {
+        error_setg(errp, "x-bennu-dirty: no x-bennu-cut yet");
+        return NULL;
+    }
+    if (bennu_countdown) {
+        error_setg(errp, "x-bennu-dirty: pre-ship rounds ran; the pages "
+                   "they handed out are not recorded");
+        return NULL;
+    }
+    rb = bennu_shared_block(errp);
+    if (!rb) {
+        return NULL;
+    }
+    npages = qemu_ram_get_used_length(rb) / psize;
+
+    memory_global_dirty_log_sync(false);
+    snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0, npages * psize,
+                                                    DIRTY_MEMORY_MIGRATION);
+    memory_global_after_dirty_log_sync();
+    bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    for (w = 0; w < npages / BITS_PER_LONG; w++) {
+        unsigned long word = bits[w] | (with_last ? bennu_last_cut[w] : 0);
+
+        dirty += ctpopl(bits[w]);
+        last += ctpopl(bennu_last_cut[w]);
+        while (word) {
+            uint64_t le = cpu_to_le64(w * BITS_PER_LONG + ctzl(word));
+
+            word &= word - 1;
+            g_array_append_val(idx, le);
+        }
+    }
+    /* Read, not taken: the bits go back. */
+    bennu_remark_dirty(rb, snap, npages);
+
+    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    if (fd < 0) {
+        return NULL;
+    }
+    ok = bennu_write(fd, idx->data, idx->len * sizeof(uint64_t),
+                     "dirty index", errp);
+    close(fd);
+    if (!ok) {
+        return NULL;
+    }
+    ret = g_new0(BennuDirty, 1);
+    ret->pages = idx->len;
+    ret->dirty = dirty;
+    ret->last_cut = last;
     return ret;
 }
 

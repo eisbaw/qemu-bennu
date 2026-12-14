@@ -1798,6 +1798,50 @@
   'features': [ 'unstable' ] }
 
 ##
+# @BennuDirty:
+#
+# Result of `x-bennu-dirty`.
+#
+# @pages: page indices written to the file (the union)
+#
+# @dirty: pages dirty since the last cut
+#
+# @last-cut: pages the last cut carried
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuDirty',
+  'data': { 'pages': 'uint64', 'dirty': 'uint64', 'last-cut': 'uint64' } }
+
+##
+# @x-bennu-dirty:
+#
+# On a stopped VM that `x-bennu-cut` tracks: the indices of every page
+# of the shared RAM block that may differ from the generation its
+# standby holds, provided that standby committed at least the cut
+# before the last one: pages dirty since the last cut, and pages the
+# last cut carried.  Written to @filename (u64 little endian,
+# ascending).  Nothing is cleared.  Refused after pre-ship rounds (the
+# pages they handed out ahead of a cut are not recorded).
+#
+# @filename: output file, created or truncated
+#
+# @last-cut: add the pages the last cut carried (default true);
+#     false gives the dirty bitmap alone, a set that misses a cut
+#     the standby never committed (for tests)
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-dirty',
+  'data': { 'filename': 'str', '*last-cut': 'bool' },
+  'returns': 'BennuDirty',
+  'features': [ 'unstable' ] }
+
+##
 # @xen-set-global-dirty-log:
 #
 # Enable or disable the global dirty log mode.
