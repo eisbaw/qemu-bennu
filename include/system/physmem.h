@@ -101,6 +101,8 @@ physical_memory_snapshot_and_clear_dirty(MemoryRegion *mr, hwaddr offset,
 bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
                                         ram_addr_t start,
                                         ram_addr_t length);
+const unsigned long *
+physical_memory_snapshot_bitmap(DirtyBitmapSnapshot *snap, ram_addr_t start);
 int ram_block_rebind(Error **errp);
 
 #endif

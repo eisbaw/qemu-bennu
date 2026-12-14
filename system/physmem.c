@@ -1208,6 +1208,22 @@ bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
     return false;
 }
 
+/*
+ * The snapshot's dirty bits from @start on, a bit per target page: bit n
+ * is the page @start + n pages.  @start must fall on a word of the bitmap,
+ * so a caller can walk it a word at a time.
+ */
+const unsigned long *
+physical_memory_snapshot_bitmap(DirtyBitmapSnapshot *snap, ram_addr_t start)
+{
+    unsigned long page;
+
+    assert(start >= snap->start && start < snap->end);
+    page = (start - snap->start) >> TARGET_PAGE_BITS;
+    assert(page % BITS_PER_LONG == 0);
+    return snap->dirty + page / BITS_PER_LONG;
+}
+
 uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
                                                 ram_addr_t start,
                                                 ram_addr_t pages)

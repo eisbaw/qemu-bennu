@@ -37,6 +37,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
+#include "qemu/host-utils.h"
 #include "qemu/iov.h"
 #include "qemu/rcu.h"
 #include "qapi/error.h"
@@ -150,16 +151,62 @@ static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
                                uint64_t npages)
 {
     size_t psize = qemu_target_page_size();
-    uint64_t i;
+    const unsigned long *bits = physical_memory_snapshot_bitmap(snap,
+                                                                rb->offset);
+    uint64_t w;
 
-    for (i = 0; i < npages; i++) {
-        ram_addr_t addr = rb->offset + i * psize;
+    for (w = 0; w < npages / BITS_PER_LONG; w++) {
+        unsigned long word = bits[w];
 
-        if (physical_memory_snapshot_get_dirty(snap, addr, psize)) {
-            physical_memory_set_dirty_range(addr, psize,
+        while (word) {
+            uint64_t i = w * BITS_PER_LONG + ctzl(word);
+
+            word &= word - 1;
+            physical_memory_set_dirty_range(rb->offset + i * psize, psize,
                                             1 << DIRTY_MEMORY_MIGRATION);
         }
     }
+}
+
+/*
+ * The pages of bitmap word @w (pages @w * BITS_PER_LONG on) whose
+ * pre-ship countdown runs, as bits; 0 without pre-ship rounds.
+ */
+static unsigned long bennu_countdown_word(uint64_t w)
+{
+    const uint8_t *c;
+    unsigned long bits = 0;
+    unsigned b;
+
+    if (!bennu_countdown) {
+        return 0;
+    }
+    c = bennu_countdown + w * BITS_PER_LONG;
+    if (buffer_is_zero(c, BITS_PER_LONG)) {
+        return 0;
+    }
+    for (b = 0; b < BITS_PER_LONG; b++) {
+        bits |= (unsigned long)!!c[b] << b;
+    }
+    return bits;
+}
+
+/*
+ * The cut and the pre-ship rounds walk the snapshot of @rb a word at a
+ * time: @rb must start and end on a word of the dirty bitmap.
+ */
+static bool bennu_check_word_aligned(RAMBlock *rb, const char *what,
+                                     Error **errp)
+{
+    size_t psize = qemu_target_page_size();
+
+    if (rb->offset % (psize * BITS_PER_LONG) ||
+        qemu_ram_get_used_length(rb) % (psize * BITS_PER_LONG)) {
+        error_setg(errp, "%s: RAM block '%s' is not word aligned", what,
+                   qemu_ram_get_idstr(rb));
+        return false;
+    }
+    return true;
 }
 
 static bool bennu_write(int fd, const void *buf, size_t len,
@@ -281,7 +328,8 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     g_autoptr(GByteArray) held = NULL;
     BennuCut *ret = NULL;
     RAMBlock *rb;
-    uint64_t npages, i, t0, t1, t2;
+    const unsigned long *bits;
+    uint64_t npages, i, w, t0, t1, t2;
     uint64_t blocks_bytes = 0;
     uint8_t *host;
     int fd = -1;
@@ -294,11 +342,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (!rb) {
         return NULL;
     }
-    /* physical_memory_snapshot_and_clear_dirty works on whole words. */
-    if (rb->offset % (psize * BITS_PER_LONG) ||
-        qemu_ram_get_used_length(rb) % (psize * BITS_PER_LONG)) {
-        error_setg(errp, "x-bennu-cut: RAM block '%s' is not word aligned",
-                   qemu_ram_get_idstr(rb));
+    if (!bennu_check_word_aligned(rb, "x-bennu-cut", errp)) {
         return NULL;
     }
     if (!bennu_tracking) {
@@ -344,26 +388,29 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
 
     ret = g_new0(BennuCut, 1);
     host = qemu_ram_get_host_addr(rb);
-    for (i = 0; i < npages; i++) {
-        uint64_t le;
+    /* A word at a time: the dirty pages are few, the block's pages many. */
+    bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    for (w = 0; w < npages / BITS_PER_LONG; w++) {
+        unsigned long word = bits[w] | bennu_countdown_word(w);
 
-        if (!physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
-                                                psize) &&
-            !(bennu_countdown && bennu_countdown[i])) {
-            continue;
+        while (word) {
+            uint64_t le;
+
+            i = w * BITS_PER_LONG + ctzl(word);
+            word &= word - 1;
+            ret->dirty++;
+            if (has_plant_clear_page && i * psize == plant_clear_page) {
+                /* Planted bug: the bit is gone before the copy. */
+                ret->has_plant_cleared = true;
+                ret->plant_cleared = true;
+                continue;
+            }
+            if (skip_zero && buffer_is_zero(host + i * psize, psize)) {
+                continue;
+            }
+            le = cpu_to_le64(i);
+            g_array_append_val(idx, le);
         }
-        ret->dirty++;
-        if (has_plant_clear_page && i * psize == plant_clear_page) {
-            /* Planted bug: the bit is gone before the copy. */
-            ret->has_plant_cleared = true;
-            ret->plant_cleared = true;
-            continue;
-        }
-        if (skip_zero && buffer_is_zero(host + i * psize, psize)) {
-            continue;
-        }
-        le = cpu_to_le64(i);
-        g_array_append_val(idx, le);
     }
     if (has_plant_clear_page && !ret->has_plant_cleared) {
         ret->has_plant_cleared = true;
@@ -485,7 +532,8 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
     g_autofree DirtyBitmapSnapshot *snap = NULL;
     BennuPreship *ret;
     RAMBlock *rb;
-    uint64_t npages, i, t0, t1;
+    const unsigned long *bits;
+    uint64_t npages, i, w, t0, t1;
     int fd;
 
     if (rounds < 1 || rounds > 3) {
@@ -498,7 +546,7 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
         return NULL;
     }
     rb = bennu_shared_block(errp);
-    if (!rb) {
+    if (!rb || !bennu_check_word_aligned(rb, "x-bennu-preship", errp)) {
         return NULL;
     }
     npages = qemu_ram_get_used_length(rb) / psize;
@@ -520,23 +568,35 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
     t1 = get_clock_realtime();
 
     ret = g_new0(BennuPreship, 1);
-    for (i = 0; i < npages; i++) {
-        uint64_t le;
+    /*
+     * A word at a time, over the pages dirty now or counting down: a dirty
+     * page restarts its count, a page that reaches zero is due; the rest
+     * stay pending.
+     */
+    bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    for (w = 0; w < npages / BITS_PER_LONG; w++) {
+        unsigned long dirty = bits[w];
+        unsigned long word = dirty | bennu_countdown_word(w);
 
-        if (physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
-                                               psize)) {
-            ret->dirty++;
-            bennu_countdown[i] = rounds;
-            continue;
+        while (word) {
+            unsigned b = ctzl(word);
+            uint64_t le;
+
+            word &= word - 1;
+            i = w * BITS_PER_LONG + b;
+            if (dirty & (1UL << b)) {
+                ret->dirty++;
+                bennu_countdown[i] = rounds;
+                ret->pending++;
+                continue;
+            }
+            if (--bennu_countdown[i]) {
+                ret->pending++;
+                continue;
+            }
+            le = cpu_to_le64(i);
+            g_array_append_val(idx, le);
         }
-        if (!bennu_countdown[i] || --bennu_countdown[i]) {
-            continue;
-        }
-        le = cpu_to_le64(i);
-        g_array_append_val(idx, le);
-    }
-    for (i = 0; i < npages; i++) {
-        ret->pending += !!bennu_countdown[i];
     }
 
     fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
