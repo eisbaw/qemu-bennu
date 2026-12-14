@@ -1679,6 +1679,57 @@
   'features': [ 'unstable' ] }
 
 ##
+# @BennuPreship:
+#
+# Result of `x-bennu-preship`.
+#
+# @pages: page indices written to the file (pages now due to ship)
+#
+# @dirty: pages dirtied since the previous round or cut
+#
+# @pending: pages dirtied and not yet due after this round; the next
+#     cut carries them
+#
+# @sync-us: dirty sync and bitmap snapshot, microseconds
+#
+# @scan-us: countdown update and index write, microseconds
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuPreship',
+  'data': { 'pages': 'uint64', 'dirty': 'uint64', 'pending': 'uint64',
+            'sync-us': 'uint64', 'scan-us': 'uint64' } }
+
+##
+# @x-bennu-preship:
+#
+# One pre-ship round on a running VM tracked by `x-bennu-cut`: dirty
+# sync, snapshot and clear of the shared RAM block's dirty bits, then
+# a per-page countdown.  A page dirtied since the previous round or
+# cut becomes pending with @rounds rounds to go; a pending page that
+# stays clean for that many rounds is due: its index is written to
+# @filename (u64 little endian, ascending) and it is no longer
+# pending, so the caller must ship its contents, read after this
+# command returned (a write after the clear marks it dirty again).
+# Pages still pending are carried by the next cut, which clears every
+# countdown.
+#
+# @filename: output file, created or truncated
+#
+# @rounds: clean rounds before a page is due, 1 to 3
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-preship',
+  'data': { 'filename': 'str', 'rounds': 'uint8' },
+  'returns': 'BennuPreship',
+  'features': [ 'unstable' ] }
+
+##
 # @xen-set-global-dirty-log:
 #
 # Enable or disable the global dirty log mode.

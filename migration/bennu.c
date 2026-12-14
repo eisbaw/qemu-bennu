@@ -27,6 +27,12 @@
  * Order at the cut: device state first (saving may dirty RAM), then the
  * final dirty sync (KVM bitmap and QEMU's own DMA writes, both in the
  * DIRTY_MEMORY_MIGRATION client), then copy and clear.
+ *
+ * Pre-ship rounds (x-bennu-preship) sync and clear the same bitmap while
+ * the guest runs.  A page they cleared is pending until it has stayed
+ * clean for the round count (then its index is handed out, and the
+ * caller ships its contents ahead of the cut) or until the next cut,
+ * which carries every pending page as if its bit were still set.
  */
 
 #include "qemu/osdep.h"
@@ -54,6 +60,14 @@
 
 /* Dirty tracking runs from the first cut on and is never stopped. */
 static bool bennu_tracking;
+/*
+ * Pre-ship countdown per page of the shared block (NULL before the first
+ * round): 0 is not pending, else the clean rounds left before it is due.
+ * A pending page's dirty bit was cleared by a round, so the cut must
+ * carry it.  Cleared by every successful cut.
+ */
+static uint8_t *bennu_countdown;
+static uint64_t bennu_countdown_pages;
 /*
  * Held while tracking: a stock migration or snapshot would end with
  * memory_global_dirty_log_stop() and silently blind every later cut.
@@ -334,7 +348,8 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
         uint64_t le;
 
         if (!physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
-                                                psize)) {
+                                                psize) &&
+            !(bennu_countdown && bennu_countdown[i])) {
             continue;
         }
         ret->dirty++;
@@ -406,6 +421,9 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     ret->save_us = (t1 - t0) / 1000;
     ret->sync_us = (t2 - t1) / 1000;
     ret->copy_us = (get_clock_realtime() - t2) / 1000;
+    if (bennu_countdown) {
+        memset(bennu_countdown, 0, bennu_countdown_pages);
+    }
     /* Last, once nothing can fail: a retried cut closes the epoch once. */
     ret->has_queue_epoch = filter_bennu_cut(&ret->queue_epoch);
     goto out;
@@ -456,6 +474,91 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         ret->cont_t = get_clock_realtime();
         vm_start();
     }
+    return ret;
+}
+
+BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
+                                  Error **errp)
+{
+    size_t psize = qemu_target_page_size();
+    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
+    g_autofree DirtyBitmapSnapshot *snap = NULL;
+    BennuPreship *ret;
+    RAMBlock *rb;
+    uint64_t npages, i, t0, t1;
+    int fd;
+
+    if (rounds < 1 || rounds > 3) {
+        error_setg(errp, "x-bennu-preship: rounds %u, want 1 to 3", rounds);
+        return NULL;
+    }
+    if (!bennu_tracking) {
+        error_setg(errp, "x-bennu-preship: no x-bennu-cut yet (nothing "
+                   "tracked, nothing for the standby to stage against)");
+        return NULL;
+    }
+    rb = bennu_shared_block(errp);
+    if (!rb) {
+        return NULL;
+    }
+    npages = qemu_ram_get_used_length(rb) / psize;
+    if (!bennu_countdown) {
+        bennu_countdown = g_malloc0(npages);
+        bennu_countdown_pages = npages;
+    } else if (bennu_countdown_pages != npages) {
+        error_setg(errp, "x-bennu-preship: RAM block '%s' is %" PRIu64
+                   " pages, it was %" PRIu64, qemu_ram_get_idstr(rb), npages,
+                   bennu_countdown_pages);
+        return NULL;
+    }
+
+    t0 = get_clock_realtime();
+    memory_global_dirty_log_sync(false);
+    snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0, npages * psize,
+                                                    DIRTY_MEMORY_MIGRATION);
+    memory_global_after_dirty_log_sync();
+    t1 = get_clock_realtime();
+
+    ret = g_new0(BennuPreship, 1);
+    for (i = 0; i < npages; i++) {
+        uint64_t le;
+
+        if (physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
+                                               psize)) {
+            ret->dirty++;
+            bennu_countdown[i] = rounds;
+            continue;
+        }
+        if (!bennu_countdown[i] || --bennu_countdown[i]) {
+            continue;
+        }
+        le = cpu_to_le64(i);
+        g_array_append_val(idx, le);
+    }
+    for (i = 0; i < npages; i++) {
+        ret->pending += !!bennu_countdown[i];
+    }
+
+    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    if (fd < 0 || !bennu_write(fd, idx->data, idx->len * sizeof(uint64_t),
+                               "preship index", errp)) {
+        /*
+         * The due pages are no longer pending and their bits are clear:
+         * pend them again, so the next cut carries them.
+         */
+        for (i = 0; i < idx->len; i++) {
+            bennu_countdown[le64_to_cpu(g_array_index(idx, uint64_t, i))] = 1;
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        qapi_free_BennuPreship(ret);
+        return NULL;
+    }
+    close(fd);
+    ret->pages = idx->len;
+    ret->sync_us = (t1 - t0) / 1000;
+    ret->scan_us = (get_clock_realtime() - t1) / 1000;
     return ret;
 }
 
