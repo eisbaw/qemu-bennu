@@ -27,6 +27,10 @@
 #include "qemu/osdep.h"
 #include "net/filter.h"
 #include "net/filter-bennu.h"
+#include "net/checksum.h"
+#include "net/net.h"
+#include "qemu/bswap.h"
+#include "standard-headers/linux/virtio_net.h"
 #include "qemu/iov.h"
 #include "qemu/error-report.h"
 #include "qemu/queue.h"
@@ -128,6 +132,58 @@ bool filter_bennu_cut(uint64_t *closed)
 {
     *closed = bennu_epoch++;
     return !QTAILQ_EMPTY(&bennu_filters);
+}
+
+/*
+ * Append @p to @out as a plain Ethernet frame, the way it would leave the
+ * tap: without the virtio-net header, its checksums filled in if the guest
+ * left them to the host.  A segmentation offload frame is larger than the
+ * link's MTU and is left out, with a warning (the standby cannot send it).
+ */
+static void filter_bennu_append_frame(GByteArray *out, NetFilterState *nf,
+                                      BennuPacket *p)
+{
+    size_t hdr_len = p->flags & QEMU_NET_PACKET_FLAG_RAW ?
+                     0 : qemu_get_vnet_hdr_len(nf->netdev);
+    struct virtio_net_hdr *hdr = (struct virtio_net_hdr *)p->data;
+    g_autofree uint8_t *frame = NULL;
+    size_t len;
+    uint32_t le;
+
+    if (p->size <= hdr_len) {
+        warn_report("filter-bennu: held packet of %zu bytes, no frame after "
+                    "the %zu-byte vnet header", p->size, hdr_len);
+        return;
+    }
+    if (hdr_len && hdr->gso_type != VIRTIO_NET_HDR_GSO_NONE) {
+        warn_report("filter-bennu: held segmentation offload frame (%zu "
+                    "bytes) not carried for re-emission", p->size);
+        return;
+    }
+    len = p->size - hdr_len;
+    frame = g_memdup2(p->data + hdr_len, len);
+    if (hdr_len && (hdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM)) {
+        net_checksum_calculate(frame, len, CSUM_ALL);
+    }
+    le = cpu_to_le32(len);
+    g_byte_array_append(out, (const guint8 *)&le, sizeof(le));
+    g_byte_array_append(out, frame, len);
+}
+
+GByteArray *filter_bennu_filling_frames(void)
+{
+    GByteArray *out = g_byte_array_new();
+    FilterBennuState *s;
+    BennuPacket *p;
+
+    QTAILQ_FOREACH(s, &bennu_filters, link) {
+        QTAILQ_FOREACH(p, &s->held, next) {
+            if (p->epoch == bennu_epoch) {
+                filter_bennu_append_frame(out, NETFILTER(s), p);
+            }
+        }
+    }
+    return out;
 }
 
 BennuRelease *qmp_x_bennu_release(uint64_t epoch, bool has_plant_ahead,

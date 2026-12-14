@@ -17,6 +17,9 @@
  *   <pages> x page  page contents, same order
  *   <blocks> bytes  with @blocks: per non-shared block, u32 name length,
  *                   name, u64 length, contents
+ *   <frames> bytes  with @frames: the guest frames the output gate holds
+ *                   for the epoch this cut closes, each a u32 length and
+ *                   the frame (filter_bennu_filling_frames)
  *   <blob> bytes    device state: a migration stream without RAM sections
  *                   (header, configuration, devices, EOF, vmdesc), which a
  *                   stock "migrate-incoming" loads
@@ -254,13 +257,14 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
                            bool has_plant_clear_page,
                            uint64_t plant_clear_page,
                            bool plant_fail_after_clear, bool blocks,
-                           bool vmdesc, Error **errp)
+                           bool vmdesc, bool frames, Error **errp)
 {
     size_t psize = qemu_target_page_size();
     g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
     g_autoptr(GArray) iov = g_array_new(false, false, sizeof(struct iovec));
     g_autofree DirtyBitmapSnapshot *snap = NULL;
     g_autoptr(GByteArray) dev = NULL;
+    g_autoptr(GByteArray) held = NULL;
     BennuCut *ret = NULL;
     RAMBlock *rb;
     uint64_t npages, i, t0, t1, t2;
@@ -384,6 +388,12 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (blocks && !bennu_write_blocks(fd, &blocks_bytes, errp)) {
         goto fail;
     }
+    if (frames) {
+        held = filter_bennu_filling_frames();
+        if (!bennu_write(fd, held->data, held->len, "held frames", errp)) {
+            goto fail;
+        }
+    }
     if (!bennu_write(fd, dev->data, dev->len, "device state", errp)) {
         goto fail;
     }
@@ -391,6 +401,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     ret->pages = idx->len;
     ret->blob = dev->len;
     ret->blocks = blocks_bytes;
+    ret->frames = held ? held->len : 0;
     ret->ram_block = g_strdup(qemu_ram_get_idstr(rb));
     ret->save_us = (t1 - t0) / 1000;
     ret->sync_us = (t2 - t1) / 1000;
@@ -419,6 +430,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_blocks, bool blocks,
                           bool has_resume, bool resume,
                           bool has_vmdesc, bool vmdesc,
+                          bool has_frames, bool frames,
                           Error **errp)
 {
     BennuCut *ret;
@@ -435,7 +447,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
     }
     ret = bennu_cut(filename, skip_zero, has_plant_clear_page,
                     plant_clear_page, plant_fail_after_clear, blocks,
-                    !has_vmdesc || vmdesc, errp);
+                    !has_vmdesc || vmdesc, frames, errp);
     /* A failed cut leaves the VM stopped, for a retry in the same window. */
     if (ret && resume) {
         ret->has_stopped_t = true;

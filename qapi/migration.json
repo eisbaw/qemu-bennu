@@ -1570,6 +1570,9 @@
 # @blocks: bytes of non-shared RAM blocks, written between the pages
 #     and the device state (0 without @blocks)
 #
+# @frames: bytes of held guest frames, written after the blocks and
+#     before the device state (0 without @frames)
+#
 # @ram-block: the shared RAM block the pages belong to
 #
 # @dirty: pages reported dirty (written, zero-skipped or planted away)
@@ -1597,7 +1600,7 @@
 ##
 { 'struct': 'BennuCut',
   'data': { 'pages': 'uint64', 'blob': 'uint64', 'blocks': 'uint64',
-            'ram-block': 'str',
+            'frames': 'uint64', 'ram-block': 'str',
             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
             'copy-us': 'uint64', '*plant-cleared': 'bool',
             '*queue-epoch': 'uint64', '*stopped-t': 'uint64',
@@ -1637,6 +1640,10 @@
 # @vmdesc: write the JSON description at the end of the device state
 #     (default true); only stream parsers need it, a load does not
 #
+# @frames: also write the guest frames a `filter-bennu` output gate
+#     holds for the epoch this cut closes, before the device state
+#     (default false), so a promoted standby can re-emit them
+#
 # Features:
 #
 # @unstable: This command is experimental.
@@ -1647,7 +1654,7 @@
   'data': { 'filename': 'str', '*skip-zero': 'bool',
             '*plant-clear-page': 'uint64',
             '*plant-fail-after-clear': 'bool', '*blocks': 'bool',
-            '*resume': 'bool', '*vmdesc': 'bool' },
+            '*resume': 'bool', '*vmdesc': 'bool', '*frames': 'bool' },
   'returns': 'BennuCut',
   'features': [ 'unstable' ] }
 
