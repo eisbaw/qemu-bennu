@@ -28,6 +28,10 @@
  * final dirty sync (KVM bitmap and QEMU's own DMA writes, both in the
  * DIRTY_MEMORY_MIGRATION client), then copy and clear.
  *
+ * Live seed passes (x-bennu-seed-pass) sync and clear the same bitmap
+ * while the guest runs, before the first cut, so that the first cut
+ * carries only what the last pass left dirty.
+ *
  * Pre-ship rounds (x-bennu-preship) sync and clear the same bitmap while
  * the guest runs.  A page they cleared is pending until it has stayed
  * clean for the round count (then its index is handed out, and the
@@ -61,7 +65,7 @@
 #include "qemu-file.h"
 #include "savevm.h"
 
-/* Dirty tracking runs from the first cut on and is never stopped. */
+/* Dirty tracking runs from the first seed pass or cut on, never stopped. */
 static bool bennu_tracking;
 /*
  * Pre-ship countdown per page of the shared block (NULL before the first
@@ -318,6 +322,28 @@ static bool bennu_check_blocks(Error **errp)
 }
 
 /*
+ * Start dirty tracking (once).  Every page is dirty until the first sync,
+ * so the first seed pass, or else the first cut, carries all of RAM.
+ */
+static bool bennu_track_start(Error **errp)
+{
+    if (bennu_tracking) {
+        return true;
+    }
+    error_setg(&bennu_blocker, "x-bennu-cut tracks dirty pages; a "
+               "migration or snapshot would stop that tracking");
+    if (migrate_add_blocker(&bennu_blocker, errp) < 0) {
+        return false;
+    }
+    if (!memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, errp)) {
+        migrate_del_blocker(&bennu_blocker);
+        return false;
+    }
+    bennu_tracking = true;
+    return true;
+}
+
+/*
  * The cut proper, on a stopped VM: device state, final dirty sync, then
  * the dirty pages and the device state written to @filename.  On failure
  * after the bitmap was cleared, the cleared bits are marked dirty again.
@@ -353,18 +379,8 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (!bennu_check_word_aligned(rb, "x-bennu-cut", errp)) {
         return NULL;
     }
-    if (!bennu_tracking) {
-        error_setg(&bennu_blocker, "x-bennu-cut tracks dirty pages; a "
-                   "migration or snapshot would stop that tracking");
-        if (migrate_add_blocker(&bennu_blocker, errp) < 0) {
-            return NULL;
-        }
-        /* Every page is dirty until the first sync: the first cut is whole. */
-        if (!memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, errp)) {
-            migrate_del_blocker(&bennu_blocker);
-            return NULL;
-        }
-        bennu_tracking = true;
+    if (!bennu_track_start(errp)) {
+        return NULL;
     }
 
     t0 = get_clock_realtime();
@@ -580,9 +596,9 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
         error_setg(errp, "x-bennu-preship: rounds %u, want 1 to 3", rounds);
         return NULL;
     }
-    if (!bennu_tracking) {
-        error_setg(errp, "x-bennu-preship: no x-bennu-cut yet (nothing "
-                   "tracked, nothing for the standby to stage against)");
+    if (!bennu_blocks_shipped) {
+        error_setg(errp, "x-bennu-preship: no x-bennu-cut yet (no "
+                   "generation for the standby to stage against)");
         return NULL;
     }
     rb = bennu_shared_block(errp);
@@ -656,6 +672,79 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
         return NULL;
     }
     close(fd);
+    ret->pages = idx->len;
+    ret->sync_us = (t1 - t0) / 1000;
+    ret->scan_us = (get_clock_realtime() - t1) / 1000;
+    return ret;
+}
+
+/*
+ * A live seed pass on a running VM, before the first cut: the pages the
+ * dirty bitmap holds since the previous pass (the first pass: all of RAM)
+ * are cleared and their indices written out; the caller reads them from
+ * the shared RAM file and writes them straight into the standby's.  A
+ * page written after the clear is dirty again, so the next pass or the
+ * first cut, taken with the VM stopped, carries it.  No page is read
+ * here: under the BQL, reading all of a large guest's RAM stalls it.
+ */
+BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
+{
+    size_t psize = qemu_target_page_size();
+    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
+    g_autofree DirtyBitmapSnapshot *snap = NULL;
+    BennuSeedPass *ret;
+    RAMBlock *rb;
+    const unsigned long *bits;
+    uint64_t npages, w, t0, t1;
+    int fd;
+
+    if (migration_is_running()) {
+        error_setg(errp, "x-bennu-seed-pass: a migration is running");
+        return NULL;
+    }
+    if (bennu_blocks_shipped) {
+        error_setg(errp, "x-bennu-seed-pass: the first cut was taken; the "
+                   "standby holds a generation, pages ship in cuts");
+        return NULL;
+    }
+    rb = bennu_shared_block(errp);
+    if (!rb || !bennu_check_word_aligned(rb, "x-bennu-seed-pass", errp) ||
+        !bennu_track_start(errp)) {
+        return NULL;
+    }
+    npages = qemu_ram_get_used_length(rb) / psize;
+
+    t0 = get_clock_realtime();
+    memory_global_dirty_log_sync(false);
+    snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0, npages * psize,
+                                                    DIRTY_MEMORY_MIGRATION);
+    memory_global_after_dirty_log_sync();
+    t1 = get_clock_realtime();
+
+    bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    for (w = 0; w < npages / BITS_PER_LONG; w++) {
+        unsigned long word = bits[w];
+
+        while (word) {
+            uint64_t le = cpu_to_le64(w * BITS_PER_LONG + ctzl(word));
+
+            word &= word - 1;
+            g_array_append_val(idx, le);
+        }
+    }
+
+    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    if (fd < 0 || !bennu_write(fd, idx->data, idx->len * sizeof(uint64_t),
+                               "seed pass index", errp)) {
+        /* Not handed out: the next pass or the first cut must carry them. */
+        bennu_remark_dirty(rb, snap, npages);
+        if (fd >= 0) {
+            close(fd);
+        }
+        return NULL;
+    }
+    close(fd);
+    ret = g_new0(BennuSeedPass, 1);
     ret->pages = idx->len;
     ret->sync_us = (t1 - t0) / 1000;
     ret->scan_us = (get_clock_realtime() - t1) / 1000;

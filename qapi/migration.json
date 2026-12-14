@@ -1753,6 +1753,51 @@
   'features': [ 'unstable' ] }
 
 ##
+# @BennuSeedPass:
+#
+# Result of `x-bennu-seed-pass`.
+#
+# @pages: page indices written to the file: the pages dirty since the
+#     previous pass (the first pass: all)
+#
+# @sync-us: dirty sync and bitmap snapshot, microseconds
+#
+# @scan-us: bitmap walk and index write, microseconds
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuSeedPass',
+  'data': { 'pages': 'uint64',
+            'sync-us': 'uint64', 'scan-us': 'uint64' } }
+
+##
+# @x-bennu-seed-pass:
+#
+# One live seed pass on a running VM, before the first `x-bennu-cut`.
+# The first pass starts dirty tracking (every page dirty).  Each pass
+# does a dirty sync, then snapshots and clears the shared RAM block's
+# dirty bits and writes the indices of the pages that were dirty to
+# @filename (u64 little endian, ascending).  The caller must ship
+# their contents, read after this command returned: a write after the
+# clear marks the page dirty again, so the next pass or the first cut
+# carries it.  No page is read (all of a large guest's RAM, read
+# under the BQL, would stall it); leaving out zero pages is the
+# caller's.  Refused once a cut was taken.
+#
+# @filename: output file, created or truncated
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-seed-pass',
+  'data': { 'filename': 'str' },
+  'returns': 'BennuSeedPass',
+  'features': [ 'unstable' ] }
+
+##
 # @xen-set-global-dirty-log:
 #
 # Enable or disable the global dirty log mode.
