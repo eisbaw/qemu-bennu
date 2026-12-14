@@ -55,6 +55,7 @@
 #include "migration/global_state.h"
 #include "migration/misc.h"
 #include "net/filter-bennu.h"
+#include "hw/virtio/virtio.h"
 #include "ram.h"
 #include "migration.h"
 #include "qemu-file.h"
@@ -517,6 +518,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
                           bool has_resume, bool resume,
                           bool has_vmdesc, bool vmdesc,
                           bool has_frames, bool frames,
+                          bool has_plant_drop_vq, uint16_t plant_drop_vq,
                           Error **errp)
 {
     static VMChangeStateEntry *stamps;
@@ -538,9 +540,11 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         stopped_t = get_clock_realtime();
     }
     paused_t = bennu_state_t;
+    virtio_plant_drop_vq = has_plant_drop_vq ? plant_drop_vq : -1;
     ret = bennu_cut(filename, skip_zero, has_plant_clear_page,
                     plant_clear_page, plant_fail_after_clear, blocks,
                     !has_vmdesc || vmdesc, frames, errp);
+    virtio_plant_drop_vq = -1;
     /* A failed cut leaves the VM stopped, for a retry in the same window. */
     if (ret && resume) {
         ret->has_stopped_t = true;

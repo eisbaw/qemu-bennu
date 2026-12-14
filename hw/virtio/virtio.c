@@ -2868,14 +2868,49 @@ static const VMStateDescription vmstate_packed_virtqueue = {
     }
 };
 
+int virtio_plant_drop_vq = -1;
+
+uint32_t virtio_saved_queues(uint32_t used)
+{
+    if (virtio_plant_drop_vq >= 0) {
+        return MIN(used, virtio_plant_drop_vq);
+    }
+    return used;
+}
+
+static int virtio_virtqueues_pre_save(void *opaque)
+{
+    VirtIODevice *vdev = opaque;
+    uint32_t i, used = 0;
+
+    for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
+        if (vdev->vq[i].vring.avail || vdev->vq[i].vring.used) {
+            used = i + 1;
+        }
+    }
+    vdev->vq_saved = virtio_saved_queues(used);
+    return 0;
+}
+
+static bool virtio_vq_saved_valid(void *opaque, int version_id)
+{
+    VirtIODevice *vdev = opaque;
+
+    return vdev->vq_saved <= VIRTIO_QUEUE_MAX;
+}
+
 static const VMStateDescription vmstate_virtio_virtqueues = {
     .name = "virtio/virtqueues",
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = &virtio_virtqueue_needed,
+    .pre_save = virtio_virtqueues_pre_save,
     .fields = (const VMStateField[]) {
-        VMSTATE_STRUCT_VARRAY_POINTER_KNOWN(vq, struct VirtIODevice,
-                      VIRTIO_QUEUE_MAX, 0, vmstate_virtqueue, VirtQueue),
+        VMSTATE_UINT32(vq_saved, VirtIODevice),
+        VMSTATE_VALIDATE("vq_saved <= VIRTIO_QUEUE_MAX",
+                         virtio_vq_saved_valid),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(vq, struct VirtIODevice,
+                      vq_saved, vmstate_virtqueue, VirtQueue),
         VMSTATE_END_OF_LIST()
     }
 };

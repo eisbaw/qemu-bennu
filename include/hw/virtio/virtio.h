@@ -172,6 +172,8 @@ struct VirtIODevice
     uint32_t generation;
     int nvectors;
     VirtQueue *vq;
+    /* Saved entries of @vq's ring addresses: up to the last non-zero one. */
+    uint32_t vq_saved;
     MemoryListener listener;
     uint16_t device_id;
     /* @vm_running: current VM running state via virtio_vmstate_change() */
@@ -292,6 +294,15 @@ void virtio_instance_init_common(Object *proxy_obj, void *data,
  * @config_size: size of the config space
  */
 void virtio_init(VirtIODevice *vdev, uint16_t device_id, size_t config_size);
+
+/*
+ * Per-queue state is saved up to the last queue with non-zero state,
+ * not for all VIRTIO_QUEUE_MAX queues: on load the rest keep their
+ * reset value, zero.  Planted bug for tests (x-bennu-cut
+ * plant-drop-vq): while >= 0, saves stop before this queue instead.
+ */
+extern int virtio_plant_drop_vq;
+uint32_t virtio_saved_queues(uint32_t used);
 
 void virtio_cleanup(VirtIODevice *vdev);
 

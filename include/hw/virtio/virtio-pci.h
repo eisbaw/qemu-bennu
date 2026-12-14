@@ -147,6 +147,8 @@ struct VirtIOPCIProxy {
     uint32_t gfselect;
     uint32_t guest_features[VIRTIO_FEATURES_NU32S];
     VirtIOPCIQueue vqs[VIRTIO_QUEUE_MAX];
+    /* Saved entries of @vqs: up to the last non-zero one. */
+    uint32_t vqs_saved;
 
     VirtIOIRQFD *vector_irqfd;
     int nvqs_with_notifiers;

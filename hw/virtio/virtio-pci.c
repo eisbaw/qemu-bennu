@@ -146,18 +146,46 @@ static bool virtio_pci_modern_state_needed(void *opaque)
  */
 QEMU_BUILD_BUG_ON(VIRTIO_FEATURES_NU32S != 4);
 
+static int virtio_pci_modern_state_pre_save(void *opaque)
+{
+    VirtIOPCIProxy *proxy = opaque;
+    uint32_t i, used = 0;
+
+    for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
+        VirtIOPCIQueue *q = &proxy->vqs[i];
+
+        if (q->num || q->enabled || q->desc[0] || q->desc[1] ||
+            q->avail[0] || q->avail[1] || q->used[0] || q->used[1]) {
+            used = i + 1;
+        }
+    }
+    proxy->vqs_saved = virtio_saved_queues(used);
+    return 0;
+}
+
+static bool virtio_pci_vqs_saved_valid(void *opaque, int version_id)
+{
+    VirtIOPCIProxy *proxy = opaque;
+
+    return proxy->vqs_saved <= VIRTIO_QUEUE_MAX;
+}
+
 static const VMStateDescription vmstate_virtio_pci_modern_state_sub = {
     .name = "virtio_pci/modern_state",
     .version_id = 1,
     .minimum_version_id = 1,
     .needed = &virtio_pci_modern_state_needed,
+    .pre_save = virtio_pci_modern_state_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(dfselect, VirtIOPCIProxy),
         VMSTATE_UINT32(gfselect, VirtIOPCIProxy),
         VMSTATE_UINT32_SUB_ARRAY(guest_features, VirtIOPCIProxy, 0, 2),
-        VMSTATE_STRUCT_ARRAY(vqs, VirtIOPCIProxy, VIRTIO_QUEUE_MAX, 0,
-                             vmstate_virtio_pci_modern_queue_state,
-                             VirtIOPCIQueue),
+        VMSTATE_UINT32(vqs_saved, VirtIOPCIProxy),
+        VMSTATE_VALIDATE("vqs_saved <= VIRTIO_QUEUE_MAX",
+                         virtio_pci_vqs_saved_valid),
+        VMSTATE_STRUCT_VARRAY_UINT32(vqs, VirtIOPCIProxy, vqs_saved, 0,
+                                     vmstate_virtio_pci_modern_queue_state,
+                                     VirtIOPCIQueue),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
