@@ -296,15 +296,16 @@ static bool bennu_writev(int fd, struct iovec *iov, unsigned int cnt,
 }
 
 /*
- * The non-shared blocks were shipped (x-bennu-cut with @blocks) and their
- * dirty bits cleared; from then on any dirty bit in them is an error.
+ * The non-shared blocks were shipped (x-bennu-cut with @blocks); from then
+ * on a cut ships them all again whenever one has a dirty page (a guest
+ * reset rewrites the BIOS and ACPI blobs).
  */
 static bool bennu_blocks_shipped;
 
 /*
  * Every non-shared migratable block to @fd as records of u32 name length,
- * name, u64 used length and contents; their dirty bits are cleared.
- * Adds the bytes written to @bytes.
+ * name, u64 used length and contents.  Adds the bytes written to @bytes.
+ * Dirty bits are left: the caller clears them once the cut succeeded.
  */
 static bool bennu_write_blocks(int fd, uint64_t *bytes, Error **errp)
 {
@@ -326,19 +327,31 @@ static bool bennu_write_blocks(int fd, uint64_t *bytes, Error **errp)
             !bennu_write(fd, qemu_ram_get_host_addr(rb), used, name, errp)) {
             return false;
         }
-        physical_memory_test_and_clear_dirty(rb->offset, used,
-                                             DIRTY_MEMORY_MIGRATION, NULL);
         *bytes += sizeof(nlen) + strlen(name) + sizeof(ule) + used;
     }
     return true;
 }
 
+/* Clear the dirty bits of every non-shared block, once they shipped. */
+static void bennu_clear_blocks(void)
+{
+    RAMBlock *rb;
+
+    RCU_READ_LOCK_GUARD();
+    RAMBLOCK_FOREACH_MIGRATABLE(rb) {
+        if (!qemu_ram_is_shared(rb)) {
+            physical_memory_test_and_clear_dirty(rb->offset,
+                                                 qemu_ram_get_used_length(rb),
+                                                 DIRTY_MEMORY_MIGRATION, NULL);
+        }
+    }
+}
+
 /*
- * After the dirty sync: fail, naming the block and offset, if a non-shared
- * (read-only) block has a page written since it was shipped.  Nothing is
- * cleared, so a retried cut fails the same way.
+ * After the dirty sync: whether a non-shared block has a page written
+ * since it was shipped.  Nothing is cleared.
  */
-static bool bennu_check_blocks(Error **errp)
+static bool bennu_blocks_dirty(void)
 {
     size_t psize = qemu_target_page_size();
     RAMBlock *rb;
@@ -352,14 +365,11 @@ static bool bennu_check_blocks(Error **errp)
         for (off = 0; off < qemu_ram_get_used_length(rb); off += psize) {
             if (physical_memory_get_dirty_flag(rb->offset + off,
                                                DIRTY_MEMORY_MIGRATION)) {
-                error_setg(errp, "x-bennu-cut: read-only RAM block '%s' was "
-                           "written at +0x%" PRIx64 " after it was shipped",
-                           qemu_ram_get_idstr(rb), off);
-                return false;
+                return true;
             }
         }
     }
-    return true;
+    return false;
 }
 
 /*
@@ -438,9 +448,8 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
                    "shipped yet (blocks)");
         goto out;
     }
-    if (!blocks && !bennu_check_blocks(errp)) {
-        goto out;
-    }
+    /* A guest reset rewrote a block: ship them all again, as a seed does. */
+    blocks = blocks || bennu_blocks_dirty();
     npages = qemu_ram_get_used_length(rb) / psize;
     snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0,
                                                     npages * psize,
@@ -542,7 +551,11 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (len > 0 && bennu_cut_size > 4 * (uint64_t)len && !ftruncate(fd, len)) {
         bennu_cut_size = len;
     }
-    bennu_blocks_shipped |= blocks;
+    if (blocks) {
+        /* Only now: a failed cut leaves them dirty for the retry. */
+        bennu_clear_blocks();
+        bennu_blocks_shipped = true;
+    }
     ret->pages = idx->len;
     ret->blob = dev->len;
     ret->blocks = blocks_bytes;

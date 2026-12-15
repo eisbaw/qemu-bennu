@@ -1568,7 +1568,7 @@
 # @blob: bytes of device state written after the pages
 #
 # @blocks: bytes of non-shared RAM blocks, written between the pages
-#     and the device state (0 without @blocks)
+#     and the device state (0 unless @blocks, or a block was dirty)
 #
 # @frames: bytes of held guest frames, written after the blocks and
 #     before the device state (0 without @frames)
@@ -1647,9 +1647,10 @@
 # @plant-fail-after-clear: fault for tests: fail right after the dirty
 #     bitmap was snapshotted and cleared
 #
-# @blocks: also write every non-shared (read-only) RAM block, by name,
-#     and clear its dirty bits; required on the first cut.  Without it
-#     a dirty bit in such a block fails the cut.
+# @blocks: also write every non-shared RAM block (ROMs, ACPI blobs),
+#     by name, and clear its dirty bits; required on the first cut.
+#     Later cuts write them all again by themselves when one has a
+#     dirty page (a guest reset rewrites them).
 #
 # @resume: the VM must be running: stop it, cut, and resume it, in one
 #     command (no monitor round trips inside the pause).  A failed cut
