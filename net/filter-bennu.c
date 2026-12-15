@@ -302,10 +302,17 @@ static void filter_bennu_cleanup(NetFilterState *nf)
 
 static void filter_bennu_status_changed(NetFilterState *nf, Error **errp)
 {
+    FilterBennuState *s = FILTER_BENNU(nf);
+
     if (!nf->on) {
-        /* Switched off, it would let output pass that no standby holds. */
-        nf->on = true;
-        error_setg(errp, "filter-bennu cannot be switched off");
+        /*
+         * Unprotected: the supervisor switches the queue off only once
+         * the witness named its primary sole holder (no standby left to
+         * wait for). Every held packet leaves now, in order; later output
+         * bypasses the filter.
+         */
+        bennu_released = MAX(bennu_released, bennu_epoch);
+        filter_bennu_flush(s);
     }
 }
 
