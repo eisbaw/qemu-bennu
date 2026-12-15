@@ -632,7 +632,14 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
                     plant_clear_page, plant_fail_after_clear, blocks,
                     !has_vmdesc || vmdesc, frames, errp);
     virtio_plant_drop_vq = -1;
-    /* A failed cut leaves the VM stopped, for a retry in the same window. */
+    /*
+     * A failed cut leaves the VM as it found it: one this command stopped
+     * runs again.  So after a failure the caller's query-status tells it
+     * apart from a refusal on a VM something else stopped.
+     */
+    if (!ret && resume) {
+        vm_start();
+    }
     if (ret && resume) {
         ret->has_stopped_t = true;
         ret->stopped_t = stopped_t;

@@ -1654,7 +1654,8 @@
 #
 # @resume: the VM must be running: stop it, cut, and resume it, in one
 #     command (no monitor round trips inside the pause).  A failed cut
-#     leaves the VM stopped, so it can be retried in the same window.
+#     resumes it too, so a VM found stopped after a failure was
+#     stopped by something else.
 #
 # @vmdesc: write the JSON description at the end of the device state
 #     (default true); only stream parsers need it, a load does not
