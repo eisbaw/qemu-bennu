@@ -90,6 +90,39 @@ static unsigned long *bennu_last_cut;
 static Error *bennu_blocker;
 
 /*
+ * The cut file stays open between cuts and is written from offset 0,
+ * never truncated per cut: a truncate inside the pause would free its
+ * tmpfs pages and the next copy allocate them again.  Bytes past a cut's
+ * length are stale; the reply's sizes say how much is the cut.  It
+ * shrinks only when it is more than four times the cut just written
+ * (the seed's leaves at the next cut).
+ */
+static int bennu_cut_fd = -1;
+static char *bennu_cut_name;
+static uint64_t bennu_cut_size;
+
+static int bennu_cut_file(const char *filename, Error **errp)
+{
+    struct stat st;
+
+    /* Reopened when unlinked meanwhile: the reader opens by name. */
+    if (bennu_cut_fd >= 0 && !g_strcmp0(bennu_cut_name, filename) &&
+        !fstat(bennu_cut_fd, &st) && st.st_nlink > 0) {
+        return bennu_cut_fd;
+    }
+    if (bennu_cut_fd >= 0) {
+        close(bennu_cut_fd);
+    }
+    g_clear_pointer(&bennu_cut_name, g_free);
+    bennu_cut_size = 0;
+    bennu_cut_fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    if (bennu_cut_fd >= 0) {
+        bennu_cut_name = g_strdup(filename);
+    }
+    return bennu_cut_fd;
+}
+
+/*
  * The one shared RAM block (guest RAM), or NULL with @errp set.  Every
  * other migratable block must be read-only.
  */
@@ -376,6 +409,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     uint64_t blocks_bytes = 0, cpusync_us = 0;
     uint8_t *host;
     int fd = -1;
+    off_t len;
 
     if (migration_is_running()) {
         error_setg(errp, "x-bennu-cut: a migration is running");
@@ -476,8 +510,12 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
         }));
     }
 
-    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    fd = bennu_cut_file(filename, errp);
     if (fd < 0) {
+        goto fail;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        error_setg_errno(errp, errno, "x-bennu-cut: seek %s", filename);
         goto fail;
     }
     if (!bennu_writev(fd, (struct iovec *)iov->data, iov->len, errp)) {
@@ -494,6 +532,15 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     }
     if (!bennu_write(fd, dev->data, dev->len, "device state", errp)) {
         goto fail;
+    }
+    len = lseek(fd, 0, SEEK_CUR);
+    if (len < 0) {
+        error_setg_errno(errp, errno, "x-bennu-cut: seek %s", filename);
+        goto fail;
+    }
+    bennu_cut_size = MAX(bennu_cut_size, len);
+    if (len > 0 && bennu_cut_size > 4 * (uint64_t)len && !ftruncate(fd, len)) {
+        bennu_cut_size = len;
     }
     bennu_blocks_shipped |= blocks;
     ret->pages = idx->len;
@@ -520,9 +567,6 @@ fail:
     qapi_free_BennuCut(ret);
     ret = NULL;
 out:
-    if (fd >= 0) {
-        close(fd);
-    }
     return ret;
 }
 
