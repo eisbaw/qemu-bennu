@@ -313,6 +313,13 @@ static void filter_bennu_status_changed(NetFilterState *nf, Error **errp)
          */
         bennu_released = MAX(bennu_released, bennu_epoch);
         filter_bennu_flush(s);
+    } else {
+        /*
+         * Held again for a new standby: the filling epoch was let out
+         * while off, but what it holds from now on waits for its own
+         * release, so it no longer counts as released.
+         */
+        bennu_released = MIN(bennu_released, bennu_epoch - 1);
     }
 }
 
