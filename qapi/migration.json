@@ -1782,7 +1782,7 @@
 # clear marks the page dirty again, so the next pass or the first cut
 # carries it.  No page is read (all of a large guest's RAM, read
 # under the BQL, would stall it); leaving out zero pages is the
-# caller's.  Refused once a cut was taken.
+# caller's.  Refused once a cut was taken, until `x-bennu-restart`.
 #
 # @filename: output file, created or truncated
 #
@@ -1795,6 +1795,28 @@
 { 'command': 'x-bennu-seed-pass',
   'data': { 'filename': 'str' },
   'returns': 'BennuSeedPass',
+  'features': [ 'unstable' ] }
+
+##
+# @x-bennu-restart:
+#
+# Start a new session for a new standby whose RAM file is all zero, on
+# a VM that may have cut before (a replaced standby, a restarted
+# supervisor, re-protection after serving unprotected).  Forgets what
+# the previous session shipped (the non-shared blocks, the last cut's
+# pages, pre-ship countdowns) and marks every page of the shared RAM
+# block dirty, so the next `x-bennu-seed-pass`, or else the next
+# `x-bennu-cut` (which must then carry @blocks), carries all of RAM.
+# Starts dirty tracking if it was not running.  The output queue's
+# epochs are not touched.
+#
+# Features:
+#
+# @unstable: This command is experimental.
+#
+# Since: 11.1
+##
+{ 'command': 'x-bennu-restart',
   'features': [ 'unstable' ] }
 
 ##

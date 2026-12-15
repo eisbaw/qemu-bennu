@@ -30,7 +30,9 @@
  *
  * Live seed passes (x-bennu-seed-pass) sync and clear the same bitmap
  * while the guest runs, before the first cut, so that the first cut
- * carries only what the last pass left dirty.
+ * carries only what the last pass left dirty.  x-bennu-restart starts a
+ * new session for a new standby on a VM that cut before: every page is
+ * dirty again and nothing counts as shipped.
  *
  * Pre-ship rounds (x-bennu-preship) sync and clear the same bitmap while
  * the guest runs.  A page they cleared is pending until it has stayed
@@ -716,7 +718,8 @@ BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
     }
     if (bennu_blocks_shipped) {
         error_setg(errp, "x-bennu-seed-pass: the first cut was taken; the "
-                   "standby holds a generation, pages ship in cuts");
+                   "standby holds a generation, pages ship in cuts (a new "
+                   "standby needs x-bennu-restart first)");
         return NULL;
     }
     rb = bennu_shared_block(errp);
@@ -761,6 +764,35 @@ BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
     ret->sync_us = (t1 - t0) / 1000;
     ret->scan_us = (get_clock_realtime() - t1) / 1000;
     return ret;
+}
+
+/*
+ * A new session on a VM that may have cut before, for a new standby whose
+ * RAM file starts all zero: the old session's state (blocks shipped, the
+ * last cut's pages, the pre-ship countdown) is forgotten, and every page
+ * of the shared block is marked dirty, so the next seed pass, or else the
+ * next cut, carries all of RAM.  Tracking goes on (or starts); the output
+ * queue's epochs are not touched.
+ */
+void qmp_x_bennu_restart(Error **errp)
+{
+    RAMBlock *rb;
+
+    if (migration_is_running()) {
+        error_setg(errp, "x-bennu-restart: a migration is running");
+        return;
+    }
+    rb = bennu_shared_block(errp);
+    if (!rb || !bennu_check_word_aligned(rb, "x-bennu-restart", errp) ||
+        !bennu_track_start(errp)) {
+        return;
+    }
+    physical_memory_set_dirty_range(rb->offset, qemu_ram_get_used_length(rb),
+                                    1 << DIRTY_MEMORY_MIGRATION);
+    bennu_blocks_shipped = false;
+    g_clear_pointer(&bennu_last_cut, g_free);
+    g_clear_pointer(&bennu_countdown, g_free);
+    bennu_countdown_pages = 0;
 }
 
 /*
