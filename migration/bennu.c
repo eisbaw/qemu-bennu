@@ -222,16 +222,11 @@ static GByteArray *bennu_save_devices(bool vmdesc, uint64_t *cpusync_us,
     return out;
 }
 
-/*
- * Mark dirty again every page of @rb that @snap holds dirty, for a cut
- * that failed after physical_memory_snapshot_and_clear_dirty().
- */
-static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
-                               uint64_t npages)
+/* Mark dirty again every page of @rb set in @bits (page 0 at bit 0). */
+static void bennu_remark_bits(RAMBlock *rb, const unsigned long *bits,
+                              uint64_t npages)
 {
     size_t psize = qemu_target_page_size();
-    const unsigned long *bits = physical_memory_snapshot_bitmap(snap,
-                                                                rb->offset);
     uint64_t w;
 
     for (w = 0; w < npages / BITS_PER_LONG; w++) {
@@ -245,6 +240,17 @@ static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
                                             1 << DIRTY_MEMORY_MIGRATION);
         }
     }
+}
+
+/*
+ * Mark dirty again every page of @rb that @snap holds dirty, for a cut
+ * that failed after physical_memory_snapshot_and_clear_dirty().
+ */
+static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
+                               uint64_t npages)
+{
+    bennu_remark_bits(rb, physical_memory_snapshot_bitmap(snap, rb->offset),
+                      npages);
 }
 
 /*
@@ -829,21 +835,29 @@ static int bennu_seed_scan(void *opaque)
  * first cut, taken with the VM stopped, carries it.  No page is read
  * here: under the BQL, reading all of a large guest's RAM stalls it.
  *
- * Only the dirty sync and the snapshot hold the main loop.  The walk of
- * the snapshot and the index write (about 90 ms for the 2M pages of the
- * first pass at 8 GiB) run on the thread pool while this coroutine
- * yields, so the guest's frames reach the tap meanwhile.  Other commands
- * of the QMP dispatcher wait for it as before.
+ * The main loop is held only by the dirty sync and by each chunk of the
+ * snapshot and clear: the clear write-protects the chunk's pages in KVM
+ * (KVM_CLEAR_DIRTY_LOG), about 4 ms per GiB when every bit is set, so
+ * whole it held the guest's frames 32 ms at 8 GiB.  Between chunks the
+ * coroutine lets the main loop run.  A write between the sync and its
+ * chunk's clear is in this pass if the sync saw the page dirty (its
+ * contents are read after the clear) and is left set in KVM for the
+ * next sync otherwise.  The walk of the bitmap and the index write
+ * (about 90 ms for the 2M pages of the first pass at 8 GiB) run on the
+ * thread pool while this coroutine yields.  Other commands of the QMP
+ * dispatcher wait for it as before.
  */
 BennuSeedPass *coroutine_fn qmp_x_bennu_seed_pass(const char *filename,
                                                   Error **errp)
 {
+    /* 256 MiB of 4 KiB pages: about 1 ms of clear with every bit set. */
+    const uint64_t chunk_pages = 64 * 1024;
     size_t psize = qemu_target_page_size();
-    g_autofree DirtyBitmapSnapshot *snap = NULL;
+    g_autofree unsigned long *bits = NULL;
     BennuSeedScan scan = { .fd = -1 };
     BennuSeedPass *ret;
     RAMBlock *rb;
-    uint64_t npages, t0, t1;
+    uint64_t npages, p, t0, t1;
 
     if (migration_is_running()) {
         error_setg(errp, "x-bennu-seed-pass: a migration is running");
@@ -866,18 +880,34 @@ BennuSeedPass *coroutine_fn qmp_x_bennu_seed_pass(const char *filename,
         return NULL;
     }
 
+    bits = bitmap_new(npages);
     t0 = get_clock_realtime();
     memory_global_dirty_log_sync(false);
-    snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0, npages * psize,
-                                                    DIRTY_MEMORY_MIGRATION);
+    for (p = 0; p < npages; p += chunk_pages) {
+        uint64_t n = MIN(chunk_pages, npages - p);
+        g_autofree DirtyBitmapSnapshot *snap =
+            physical_memory_snapshot_and_clear_dirty(rb->mr, p * psize,
+                                                     n * psize,
+                                                     DIRTY_MEMORY_MIGRATION);
+
+        memcpy(bits + p / BITS_PER_LONG,
+               physical_memory_snapshot_bitmap(snap,
+                                               rb->offset + p * psize),
+               n / 8);
+        if (p + n < npages) {
+            aio_co_schedule(qemu_get_current_aio_context(),
+                            qemu_coroutine_self());
+            qemu_coroutine_yield();
+        }
+    }
     memory_global_after_dirty_log_sync();
     t1 = get_clock_realtime();
 
-    scan.bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    scan.bits = bits;
     scan.npages = npages;
     if (thread_pool_submit_co(bennu_seed_scan, &scan) < 0) {
         /* Not handed out: the next pass or the first cut must carry them. */
-        bennu_remark_dirty(rb, snap, npages);
+        bennu_remark_bits(rb, bits, npages);
         close(scan.fd);
         error_propagate(errp, scan.err);
         return NULL;

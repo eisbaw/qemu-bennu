@@ -1731,7 +1731,8 @@
 # @pending: pages dirtied and not yet due after this round; the next
 #     cut carries them
 #
-# @sync-us: dirty sync and bitmap snapshot, microseconds
+# @sync-us: dirty sync and bitmap snapshot, microseconds (the snapshot
+#     in chunks, with the main loop running in between)
 #
 # @scan-us: countdown update and index write, microseconds
 #
@@ -1778,7 +1779,8 @@
 # @pages: page indices written to the file: the pages dirty since the
 #     previous pass (the first pass: all)
 #
-# @sync-us: dirty sync and bitmap snapshot, microseconds
+# @sync-us: dirty sync and bitmap snapshot, microseconds (the snapshot
+#     in chunks, with the main loop running in between)
 #
 # @scan-us: bitmap walk and index write, microseconds (on a worker
 #     thread: the main loop runs meanwhile)
