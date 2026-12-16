@@ -486,7 +486,8 @@
   'base': 'NetfilterProperties',
   'data': { '*max-held-bytes': 'uint64',
             '*x-plant-passthrough': { 'type': 'bool',
-                                      'features': [ 'unstable' ] } } }
+                                      'features': [ 'unstable' ],
+                                      'if': 'CONFIG_BENNU_PLANTS' } } }
 
 ##
 # @FilterMirrorProperties:

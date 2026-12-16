@@ -327,6 +327,8 @@ option('selinux', type: 'feature', value: 'auto',
        description: 'SELinux support in qemu-nbd')
 option('replication', type: 'feature', value: 'auto',
        description: 'replication support')
+option('bennu_plants', type: 'boolean', value: false,
+       description: 'Bennu planted bugs and faults (rig only)')
 option('colo_proxy', type: 'feature', value: 'auto',
        description: 'colo-proxy support')
 option('bochs', type: 'feature', value: 'auto',

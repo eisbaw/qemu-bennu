@@ -455,12 +455,14 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
                                                     npages * psize,
                                                     DIRTY_MEMORY_MIGRATION);
     t2 = get_clock_realtime();
+#ifdef CONFIG_BENNU_PLANTS
     if (plant_fail_after_clear) {
         /* Fault for tests: the cut fails once the bitmap is cleared. */
         error_setg(errp, "x-bennu-cut: planted failure after the dirty "
                    "bitmap was cleared");
         goto fail;
     }
+#endif
 
     ret = g_new0(BennuCut, 1);
     host = qemu_ram_get_host_addr(rb);
@@ -478,12 +480,14 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
             i = w * BITS_PER_LONG + ctzl(word);
             word &= word - 1;
             ret->dirty++;
+#ifdef CONFIG_BENNU_PLANTS
             if (has_plant_clear_page && i * psize == plant_clear_page) {
                 /* Planted bug: the bit is gone before the copy. */
                 ret->has_plant_cleared = true;
                 ret->plant_cleared = true;
                 continue;
             }
+#endif
             if (skip_zero && buffer_is_zero(host + i * psize, psize)) {
                 continue;
             }
@@ -491,10 +495,12 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
             g_array_append_val(idx, le);
         }
     }
+#ifdef CONFIG_BENNU_PLANTS
     if (has_plant_clear_page && !ret->has_plant_cleared) {
         ret->has_plant_cleared = true;
         ret->plant_cleared = false;
     }
+#endif
 
     /*
      * One vectored write for the index and the pages, straight from guest
@@ -596,21 +602,12 @@ static void bennu_stamp_state(void *opaque, bool running, RunState state)
     bennu_state_t = get_clock_realtime();
 }
 
-BennuCut *qmp_x_bennu_cut(const char *filename,
-                          bool has_skip_zero, bool skip_zero,
-                          bool has_plant_clear_page, uint64_t plant_clear_page,
-                          bool has_plant_fail_after_clear,
-                          bool plant_fail_after_clear,
-                          bool has_blocks, bool blocks,
-                          bool has_resume, bool resume,
-                          bool has_vmdesc, bool vmdesc,
-                          bool has_frames, bool frames,
-                          bool has_plant_drop_vq, uint16_t plant_drop_vq,
-                          Error **errp)
+BennuCut *qmp_x_bennu_cut(BennuCutArgs *arg, Error **errp)
 {
     static VMChangeStateEntry *stamps;
     uint64_t entry_t = get_clock_realtime();
     uint64_t stopped_t = 0, paused_t;
+    bool resume = arg->has_resume && arg->resume;
     BennuCut *ret;
 
     if (resume != runstate_is_running()) {
@@ -627,11 +624,22 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
         stopped_t = get_clock_realtime();
     }
     paused_t = bennu_state_t;
-    virtio_plant_drop_vq = has_plant_drop_vq ? plant_drop_vq : -1;
-    ret = bennu_cut(filename, skip_zero, has_plant_clear_page,
-                    plant_clear_page, plant_fail_after_clear, blocks,
-                    !has_vmdesc || vmdesc, frames, errp);
+#ifdef CONFIG_BENNU_PLANTS
+    virtio_plant_drop_vq = arg->has_plant_drop_vq ? arg->plant_drop_vq : -1;
+    ret = bennu_cut(arg->filename, arg->has_skip_zero && arg->skip_zero,
+                    arg->has_plant_clear_page, arg->plant_clear_page,
+                    arg->has_plant_fail_after_clear &&
+                    arg->plant_fail_after_clear,
+                    arg->has_blocks && arg->blocks,
+                    !arg->has_vmdesc || arg->vmdesc,
+                    arg->has_frames && arg->frames, errp);
     virtio_plant_drop_vq = -1;
+#else
+    ret = bennu_cut(arg->filename, arg->has_skip_zero && arg->skip_zero,
+                    false, 0, false, arg->has_blocks && arg->blocks,
+                    !arg->has_vmdesc || arg->vmdesc,
+                    arg->has_frames && arg->frames, errp);
+#endif
     /*
      * A failed cut leaves the VM as it found it: one this command stopped
      * runs again.  So after a failure the caller's query-status tells it

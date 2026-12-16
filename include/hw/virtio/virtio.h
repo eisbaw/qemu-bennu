@@ -299,9 +299,12 @@ void virtio_init(VirtIODevice *vdev, uint16_t device_id, size_t config_size);
  * Per-queue state is saved up to the last queue with non-zero state,
  * not for all VIRTIO_QUEUE_MAX queues: on load the rest keep their
  * reset value, zero.  Planted bug for tests (x-bennu-cut
- * plant-drop-vq): while >= 0, saves stop before this queue instead.
+ * plant-drop-vq, only with CONFIG_BENNU_PLANTS): while >= 0, saves
+ * stop before this queue instead.
  */
+#ifdef CONFIG_BENNU_PLANTS
 extern int virtio_plant_drop_vq;
+#endif
 uint32_t virtio_saved_queues(uint32_t used);
 
 void virtio_cleanup(VirtIODevice *vdev);

@@ -81,8 +81,10 @@ struct FilterBennuState {
     uint64_t dropped_packets;
     uint64_t dropped_bytes;
     bool listed;
+#ifdef CONFIG_BENNU_PLANTS
     /* Planted bug for tests: hold nothing. */
     bool plant_passthrough;
+#endif
 };
 
 static QTAILQ_HEAD(, FilterBennuState) bennu_filters =
@@ -105,9 +107,11 @@ static ssize_t filter_bennu_receive_iov(NetFilterState *nf,
     size_t size = iov_size(iov, iovcnt);
     BennuPacket *p;
 
+#ifdef CONFIG_BENNU_PLANTS
     if (s->plant_passthrough) {
         return 0;
     }
+#endif
     if (s->held_bytes + size > s->max_held_bytes) {
         /* Tail drop: taken and never sent, like a lost frame. */
         s->dropped_packets++;
@@ -216,11 +220,11 @@ GByteArray *filter_bennu_filling_frames(void)
     return out;
 }
 
-BennuRelease *qmp_x_bennu_release(uint64_t epoch, bool has_plant_ahead,
-                                  bool plant_ahead, Error **errp)
+BennuRelease *qmp_x_bennu_release(BennuReleaseArgs *arg, Error **errp)
 {
     FilterBennuState *s;
     BennuRelease *r;
+    uint64_t epoch = arg->epoch;
     uint64_t upto = epoch;
 
     if (epoch >= bennu_epoch) {
@@ -228,9 +232,11 @@ BennuRelease *qmp_x_bennu_release(uint64_t epoch, bool has_plant_ahead,
                    "(the filling epoch is %" PRIu64 ")", epoch, bennu_epoch);
         return NULL;
     }
-    if (has_plant_ahead && plant_ahead) {
+#ifdef CONFIG_BENNU_PLANTS
+    if (arg->has_plant_ahead && arg->plant_ahead) {
         upto = epoch + 1;
     }
+#endif
     bennu_released = MAX(bennu_released, upto);
     r = g_new0(BennuRelease, 1);
     QTAILQ_FOREACH(s, &bennu_filters, link) {
@@ -323,6 +329,7 @@ static void filter_bennu_status_changed(NetFilterState *nf, Error **errp)
     }
 }
 
+#ifdef CONFIG_BENNU_PLANTS
 static bool filter_bennu_get_passthrough(Object *obj, Error **errp)
 {
     return FILTER_BENNU(obj)->plant_passthrough;
@@ -333,6 +340,7 @@ static void filter_bennu_set_passthrough(Object *obj, bool value,
 {
     FILTER_BENNU(obj)->plant_passthrough = value;
 }
+#endif
 
 static void filter_bennu_get_max_held_bytes(Object *obj, Visitor *v,
                                             const char *name, void *opaque,
@@ -369,9 +377,11 @@ static void filter_bennu_class_init(ObjectClass *oc, const void *data)
 {
     NetFilterClass *nfc = NETFILTER_CLASS(oc);
 
+#ifdef CONFIG_BENNU_PLANTS
     object_class_property_add_bool(oc, "x-plant-passthrough",
                                    filter_bennu_get_passthrough,
                                    filter_bennu_set_passthrough);
+#endif
     object_class_property_add(oc, "max-held-bytes", "uint64",
                               filter_bennu_get_max_held_bytes,
                               filter_bennu_set_max_held_bytes, NULL, NULL);

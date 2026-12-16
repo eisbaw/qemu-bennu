@@ -2868,13 +2868,17 @@ static const VMStateDescription vmstate_packed_virtqueue = {
     }
 };
 
+#ifdef CONFIG_BENNU_PLANTS
 int virtio_plant_drop_vq = -1;
+#endif
 
 uint32_t virtio_saved_queues(uint32_t used)
 {
+#ifdef CONFIG_BENNU_PLANTS
     if (virtio_plant_drop_vq >= 0) {
         return MIN(used, virtio_plant_drop_vq);
     }
+#endif
     return used;
 }
 

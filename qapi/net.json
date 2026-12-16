@@ -1322,18 +1322,31 @@
 { 'struct': 'BennuRelease', 'data': { 'packets': 'uint64' } }
 
 ##
-# @x-bennu-release:
+# @BennuReleaseArgs:
 #
-# Let every packet that `filter-bennu` holds for an epoch at or below
-# @epoch leave, in the order the guest sent them.  @epoch must be
-# closed (`x-bennu-cut` closes the filling epoch).  Releasing an epoch
-# that already left is a no-op.
+# Arguments of `x-bennu-release`.  @plant-ahead exists only in a
+# build configured with --enable-bennu-plants (the test rig's).
 #
 # @epoch: the epoch the standby acknowledged
 #
 # @plant-ahead: planted bug for tests: release @epoch + 1 too, the
 #     filling epoch: the packets of it held now leave before any cut
 #     holds the state that produced them
+#
+# Since: 11.1
+##
+{ 'struct': 'BennuReleaseArgs',
+  'data': { 'epoch': 'uint64',
+            '*plant-ahead': { 'type': 'bool',
+                              'if': 'CONFIG_BENNU_PLANTS' } } }
+
+##
+# @x-bennu-release:
+#
+# Let every packet that `filter-bennu` holds for an epoch at or below
+# @epoch leave, in the order the guest sent them.  @epoch must be
+# closed (`x-bennu-cut` closes the filling epoch).  Releasing an epoch
+# that already left is a no-op.
 #
 # Returns: the number of packets that left (@packets)
 #
@@ -1344,7 +1357,7 @@
 # Since: 11.1
 ##
 { 'command': 'x-bennu-release',
-  'data': { 'epoch': 'uint64', '*plant-ahead': 'bool' },
+  'data': 'BennuReleaseArgs', 'boxed': true,
   'returns': 'BennuRelease',
   'features': [ 'unstable' ] }
 
