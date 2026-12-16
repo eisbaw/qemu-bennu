@@ -24,8 +24,11 @@
  * stall watchdog's view).
  *
  * The epoch counters are global, not per filter: an epoch is a property
- * of the VM's checkpoints.  No vmstate: nothing here is guest state, and
- * the standby that loads a checkpoint has no gate.
+ * of the VM's checkpoints.  Switching a filter off (unprotected) is an
+ * epoch boundary: it releases and closes the filling epoch, so the
+ * released watermark only rises and output held again after a switch
+ * back on waits for a release of its own.  No vmstate: nothing here is
+ * guest state, and the standby that loads a checkpoint has no gate.
  *
  * Attach it to the guest's netdev with queue=rx: for a netdev, rx is
  * what it receives from the guest's NIC.  sent_cb is never kept: the
@@ -84,6 +87,12 @@ struct FilterBennuState {
 #ifdef CONFIG_BENNU_PLANTS
     /* Planted bug for tests: hold nothing. */
     bool plant_passthrough;
+    /*
+     * Planted bug for tests: a switch off is no epoch boundary, and a
+     * switch back on lowers the released watermark below the filling
+     * epoch instead.
+     */
+    bool plant_same_epoch;
 #endif
 };
 
@@ -91,7 +100,7 @@ static QTAILQ_HEAD(, FilterBennuState) bennu_filters =
     QTAILQ_HEAD_INITIALIZER(bennu_filters);
 /* The filling epoch; epochs start at 1. */
 static uint64_t bennu_epoch = 1;
-/* Every epoch at or below this may leave. */
+/* Every epoch at or below this may leave; it only rises. */
 static uint64_t bennu_released;
 /* The last epoch X_BENNU_OUTPUT_HELD was emitted for. */
 static uint64_t bennu_evented;
@@ -310,22 +319,34 @@ static void filter_bennu_status_changed(NetFilterState *nf, Error **errp)
 {
     FilterBennuState *s = FILTER_BENNU(nf);
 
-    if (!nf->on) {
+#ifdef CONFIG_BENNU_PLANTS
+    if (s->plant_same_epoch) {
+        if (!nf->on) {
+            bennu_released = MAX(bennu_released, bennu_epoch);
+            filter_bennu_flush(s);
+        } else {
+            bennu_released = MIN(bennu_released, bennu_epoch - 1);
+        }
+        return;
+    }
+#endif
+    if (nf->on) {
         /*
-         * Unprotected: the supervisor switches the queue off only once
-         * the witness named its primary sole holder (no standby left to
-         * wait for). Every held packet leaves now, in order; later output
-         * bypasses the filter.
+         * Held again for a new standby: the switch off closed the epoch
+         * it released, so what is held from now on is in one nothing
+         * released yet.
          */
-        bennu_released = MAX(bennu_released, bennu_epoch);
+        return;
+    }
+    /*
+     * Unprotected: the supervisor switches the queue off only once the
+     * witness named its primary sole holder (no standby left to wait
+     * for).  Release and close the filling epoch; every held packet
+     * leaves now, in order, and later output bypasses the filter.
+     */
+    bennu_released = bennu_epoch++;
+    QTAILQ_FOREACH(s, &bennu_filters, link) {
         filter_bennu_flush(s);
-    } else {
-        /*
-         * Held again for a new standby: the filling epoch was let out
-         * while off, but what it holds from now on waits for its own
-         * release, so it no longer counts as released.
-         */
-        bennu_released = MIN(bennu_released, bennu_epoch - 1);
     }
 }
 
@@ -339,6 +360,17 @@ static void filter_bennu_set_passthrough(Object *obj, bool value,
                                          Error **errp)
 {
     FILTER_BENNU(obj)->plant_passthrough = value;
+}
+
+static bool filter_bennu_get_same_epoch(Object *obj, Error **errp)
+{
+    return FILTER_BENNU(obj)->plant_same_epoch;
+}
+
+static void filter_bennu_set_same_epoch(Object *obj, bool value,
+                                        Error **errp)
+{
+    FILTER_BENNU(obj)->plant_same_epoch = value;
 }
 #endif
 
@@ -381,6 +413,9 @@ static void filter_bennu_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "x-plant-passthrough",
                                    filter_bennu_get_passthrough,
                                    filter_bennu_set_passthrough);
+    object_class_property_add_bool(oc, "x-plant-same-epoch",
+                                   filter_bennu_get_same_epoch,
+                                   filter_bennu_set_same_epoch);
 #endif
     object_class_property_add(oc, "max-held-bytes", "uint64",
                               filter_bennu_get_max_held_bytes,

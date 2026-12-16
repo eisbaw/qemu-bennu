@@ -476,9 +476,14 @@
 # @x-plant-passthrough: planted bug for tests: hold nothing
 #     (default: false)
 #
+# @x-plant-same-epoch: planted bug for tests: switching the filter
+#     off does not close the filling epoch, and switching it on
+#     again lowers the released watermark instead (default: false)
+#
 # Features:
 #
-# @unstable: Member @x-plant-passthrough is experimental.
+# @unstable: Members @x-plant-passthrough and @x-plant-same-epoch are
+#     experimental.
 #
 # Since: 11.1
 ##
@@ -487,7 +492,10 @@
   'data': { '*max-held-bytes': 'uint64',
             '*x-plant-passthrough': { 'type': 'bool',
                                       'features': [ 'unstable' ],
-                                      'if': 'CONFIG_BENNU_PLANTS' } } }
+                                      'if': 'CONFIG_BENNU_PLANTS' },
+            '*x-plant-same-epoch': { 'type': 'bool',
+                                     'features': [ 'unstable' ],
+                                     'if': 'CONFIG_BENNU_PLANTS' } } }
 
 ##
 # @FilterMirrorProperties:
