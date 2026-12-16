@@ -44,8 +44,10 @@
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
 #include "qemu/host-utils.h"
+#include "qemu/units.h"
 #include "qemu/iov.h"
 #include "qemu/rcu.h"
+#include "qemu/thread.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-migration.h"
 #include "qobject/json-writer.h"
@@ -126,6 +128,15 @@ static Error *bennu_blocker;
 static int bennu_cut_fd = -1;
 static char *bennu_cut_name;
 static uint64_t bennu_cut_size;
+/*
+ * A shared mapping of the cut file,  bytes from 0, for
+ * the parallel copy of large cuts (bennu_copy_parallel); kept between
+ * cuts, so its page tables stay populated.  Every byte below
+ *  is allocated (written or fallocated), so a store
+ * through the mapping below it cannot hit a full tmpfs (SIGBUS).
+ */
+static uint8_t *bennu_cut_map;
+static size_t bennu_cut_map_len;
 
 static int bennu_cut_file(const char *filename, Error **errp)
 {
@@ -136,12 +147,18 @@ static int bennu_cut_file(const char *filename, Error **errp)
         !fstat(bennu_cut_fd, &st) && st.st_nlink > 0) {
         return bennu_cut_fd;
     }
+    if (bennu_cut_map) {
+        munmap(bennu_cut_map, bennu_cut_map_len);
+        bennu_cut_map = NULL;
+        bennu_cut_map_len = 0;
+    }
     if (bennu_cut_fd >= 0) {
         close(bennu_cut_fd);
     }
     g_clear_pointer(&bennu_cut_name, g_free);
     bennu_cut_size = 0;
-    bennu_cut_fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    /* Read and write: the parallel copy maps it shared. */
+    bennu_cut_fd = qemu_create(filename, O_RDWR | O_TRUNC, 0600, errp);
     if (bennu_cut_fd >= 0) {
         bennu_cut_name = g_strdup(filename);
     }
@@ -420,6 +437,148 @@ static bool bennu_track_start(Error **errp)
 }
 
 /*
+ * The index and pages of a cut into  from offset 0, one vectored write
+ * straight from guest RAM: a run of adjacent pages is one entry.
+ */
+static bool bennu_write_pages(int fd, GArray *idx, uint8_t *host,
+                              size_t psize, Error **errp)
+{
+    g_autoptr(GArray) iov = g_array_new(false, false, sizeof(struct iovec));
+    uint64_t i;
+
+    g_array_append_val(iov, ((struct iovec) {
+        .iov_base = idx->data,
+        .iov_len = idx->len * sizeof(uint64_t),
+    }));
+    for (i = 0; i < idx->len; i++) {
+        uint64_t p = le64_to_cpu(g_array_index(idx, uint64_t, i));
+        struct iovec *last = &g_array_index(iov, struct iovec, iov->len - 1);
+
+        if (i > 0 && (uint8_t *)last->iov_base + last->iov_len ==
+                     host + p * psize) {
+            last->iov_len += psize;
+            continue;
+        }
+        g_array_append_val(iov, ((struct iovec) {
+            .iov_base = host + p * psize,
+            .iov_len = psize,
+        }));
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        error_setg_errno(errp, errno, "x-bennu-cut: seek the cut file");
+        return false;
+    }
+    return bennu_writev(fd, (struct iovec *)iov->data, iov->len, errp);
+}
+
+/*
+ * Cuts whose index and pages reach this size are copied by
+ * BENNU_COPY_THREADS threads at once.  tmpfs serialises write(2) on one
+ * file (the inode lock), so the threads store through a shared mapping
+ * instead; one thread copies at a fraction of the memory bandwidth, and
+ * the copy is most of the pause of a cut with many dirty pages.  Smaller
+ * cuts keep the one writev: thread start-up would cost more than it saves.
+ */
+#define BENNU_COPY_PAR_MIN (16 * MiB)
+#define BENNU_COPY_THREADS 4
+
+typedef struct BennuCopyPart {
+    uint8_t *dst;            /* the part's first page in the mapping */
+    const uint8_t *host;     /* guest RAM */
+    const uint64_t *idx;     /* the part's page indexes, little endian */
+    uint64_t n;
+    size_t psize;
+} BennuCopyPart;
+
+static void *bennu_copy_part(void *opaque)
+{
+    BennuCopyPart *p = opaque;
+    uint64_t i = 0;
+
+    /* A run of adjacent pages is one memcpy. */
+    while (i < p->n) {
+        uint64_t first = le64_to_cpu(p->idx[i]), run = 1;
+
+        while (i + run < p->n &&
+               le64_to_cpu(p->idx[i + run]) == first + run) {
+            run++;
+        }
+        memcpy(p->dst + i * p->psize, p->host + first * p->psize,
+               run * p->psize);
+        i += run;
+    }
+    return NULL;
+}
+
+/*
+ * The index and pages of a cut (@n pages of @psize from @host) into the
+ * cut file @fd from offset 0: the bytes the writev path writes.  Leaves
+ * the file offset after them.
+ */
+static bool bennu_copy_parallel(int fd, const uint64_t *idx, uint64_t n,
+                                const uint8_t *host, size_t psize,
+                                Error **errp)
+{
+    size_t index_len = n * sizeof(uint64_t);
+    size_t len = index_len + n * psize;
+    uint64_t share = DIV_ROUND_UP(n, BENNU_COPY_THREADS);
+    BennuCopyPart parts[BENNU_COPY_THREADS];
+    QemuThread threads[BENNU_COPY_THREADS];
+    int k;
+
+    if (bennu_cut_size < len) {
+        /* Allocated now, so the stores below cannot fault on ENOSPC. */
+        if (fallocate(fd, 0, 0, len) < 0) {
+            error_setg_errno(errp, errno, "x-bennu-cut: allocate %zu bytes",
+                             len);
+            return false;
+        }
+        bennu_cut_size = len;
+    }
+    if (bennu_cut_map_len < len) {
+        void *m;
+
+        if (bennu_cut_map) {
+            munmap(bennu_cut_map, bennu_cut_map_len);
+            bennu_cut_map = NULL;
+            bennu_cut_map_len = 0;
+        }
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+            error_setg_errno(errp, errno, "x-bennu-cut: map %zu bytes", len);
+            return false;
+        }
+        bennu_cut_map = m;
+        bennu_cut_map_len = len;
+    }
+    memcpy(bennu_cut_map, idx, index_len);
+    for (k = 0; k < BENNU_COPY_THREADS; k++) {
+        uint64_t from = MIN(n, k * share);
+
+        parts[k] = (BennuCopyPart) {
+            .dst = bennu_cut_map + index_len + from * psize,
+            .host = host,
+            .idx = idx + from,
+            .n = MIN(n, from + share) - from,
+            .psize = psize,
+        };
+    }
+    for (k = 1; k < BENNU_COPY_THREADS; k++) {
+        qemu_thread_create(&threads[k], "bennu-copy", bennu_copy_part,
+                           &parts[k], QEMU_THREAD_JOINABLE);
+    }
+    bennu_copy_part(&parts[0]);
+    for (k = 1; k < BENNU_COPY_THREADS; k++) {
+        qemu_thread_join(&threads[k]);
+    }
+    if (lseek(fd, len, SEEK_SET) < 0) {
+        error_setg_errno(errp, errno, "x-bennu-cut: seek past the pages");
+        return false;
+    }
+    return true;
+}
+
+/*
  * The cut proper, on a stopped VM: device state, final dirty sync, then
  * the dirty pages and the device state written to @filename.  On failure
  * after the bitmap was cleared, the cleared bits are marked dirty again.
@@ -432,7 +591,6 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
 {
     size_t psize = qemu_target_page_size();
     g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
-    g_autoptr(GArray) iov = g_array_new(false, false, sizeof(struct iovec));
     g_autofree DirtyBitmapSnapshot *snap = NULL;
     g_autofree unsigned long *carried = NULL;
     g_autoptr(GByteArray) dev = NULL;
@@ -442,6 +600,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     const unsigned long *bits;
     uint64_t npages, i, w, t0, t1, t2;
     uint64_t blocks_bytes = 0, cpusync_us = 0;
+    bool par = false;
     uint8_t *host;
     int fd = -1;
     off_t len;
@@ -527,38 +686,14 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     }
 #endif
 
-    /*
-     * One vectored write for the index and the pages, straight from guest
-     * RAM: a run of adjacent pages is one entry.
-     */
-    g_array_append_val(iov, ((struct iovec) {
-        .iov_base = idx->data,
-        .iov_len = idx->len * sizeof(uint64_t),
-    }));
-    for (i = 0; i < idx->len; i++) {
-        uint64_t p = le64_to_cpu(g_array_index(idx, uint64_t, i));
-        struct iovec *last = &g_array_index(iov, struct iovec, iov->len - 1);
-
-        if (i > 0 && (uint8_t *)last->iov_base + last->iov_len ==
-                     host + p * psize) {
-            last->iov_len += psize;
-            continue;
-        }
-        g_array_append_val(iov, ((struct iovec) {
-            .iov_base = host + p * psize,
-            .iov_len = psize,
-        }));
-    }
-
     fd = bennu_cut_file(filename, errp);
     if (fd < 0) {
         goto fail;
     }
-    if (lseek(fd, 0, SEEK_SET) < 0) {
-        error_setg_errno(errp, errno, "x-bennu-cut: seek %s", filename);
-        goto fail;
-    }
-    if (!bennu_writev(fd, (struct iovec *)iov->data, iov->len, errp)) {
+    par = idx->len * (sizeof(uint64_t) + psize) >= BENNU_COPY_PAR_MIN;
+    if (par ? !bennu_copy_parallel(fd, (const uint64_t *)idx->data, idx->len,
+                                   host, psize, errp)
+            : !bennu_write_pages(fd, idx, host, psize, errp)) {
         goto fail;
     }
     if (blocks && !bennu_write_blocks(fd, &blocks_bytes, errp)) {
@@ -596,6 +731,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     ret->cpusync_us = cpusync_us;
     ret->sync_us = (t2 - t1) / 1000;
     ret->copy_us = (get_clock_realtime() - t2) / 1000;
+    ret->copy_threads = par ? BENNU_COPY_THREADS : 1;
     if (bennu_session.countdown) {
         memset(bennu_session.countdown, 0, bennu_session.countdown_pages);
     }
