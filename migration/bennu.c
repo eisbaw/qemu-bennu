@@ -71,19 +71,44 @@
 /* Dirty tracking runs from the first seed pass or cut on, never stopped. */
 static bool bennu_tracking;
 /*
- * Pre-ship countdown per page of the shared block (NULL before the first
- * round): 0 is not pending, else the clean rounds left before it is due.
- * A pending page's dirty bit was cleared by a round, so the cut must
- * carry it.  Cleared by every successful cut.
+ * One session: what one standby holds or is owed, from the first seed
+ * pass or cut on, until x-bennu-restart starts the next one
+ * (bennu_session_reset).  Tracking, the migration blocker and the cut
+ * file belong to the process and outlive sessions.
  */
-static uint8_t *bennu_countdown;
-static uint64_t bennu_countdown_pages;
-/*
- * The pages the last successful cut carried, a bit per page of the
- * shared block (NULL before the first cut).  Until the standby committed
- * that cut, they may differ from its generation: x-bennu-dirty adds them.
- */
-static unsigned long *bennu_last_cut;
+typedef struct BennuSession {
+    /*
+     * The non-shared blocks were shipped (x-bennu-cut with @blocks); from
+     * then on a cut ships them all again whenever one has a dirty page (a
+     * guest reset rewrites the BIOS and ACPI blobs).  Also: a cut was
+     * taken, so the standby holds a generation.
+     */
+    bool blocks_shipped;
+    /*
+     * The pages the last successful cut carried, a bit per page of the
+     * shared block (NULL before the first cut).  Until the standby
+     * committed that cut, they may differ from its generation:
+     * x-bennu-dirty adds them.
+     */
+    unsigned long *last_cut;
+    /*
+     * Pre-ship countdown per page of the shared block (NULL before the
+     * first round): 0 is not pending, else the clean rounds left before
+     * it is due.  A pending page's dirty bit was cleared by a round, so
+     * the cut must carry it.  Cleared by every successful cut.
+     */
+    uint8_t *countdown;
+    uint64_t countdown_pages;
+} BennuSession;
+
+static BennuSession bennu_session;
+
+static void bennu_session_reset(void)
+{
+    g_free(bennu_session.last_cut);
+    g_free(bennu_session.countdown);
+    bennu_session = (BennuSession){ 0 };
+}
 /*
  * Held while tracking: a stock migration or snapshot would end with
  * memory_global_dirty_log_stop() and silently blind every later cut.
@@ -232,10 +257,10 @@ static unsigned long bennu_countdown_word(uint64_t w)
     unsigned long bits = 0;
     unsigned b;
 
-    if (!bennu_countdown) {
+    if (!bennu_session.countdown) {
         return 0;
     }
-    c = bennu_countdown + w * BITS_PER_LONG;
+    c = bennu_session.countdown + w * BITS_PER_LONG;
     if (buffer_is_zero(c, BITS_PER_LONG)) {
         return 0;
     }
@@ -295,13 +320,6 @@ static bool bennu_writev(int fd, struct iovec *iov, unsigned int cnt,
     }
     return true;
 }
-
-/*
- * The non-shared blocks were shipped (x-bennu-cut with @blocks); from then
- * on a cut ships them all again whenever one has a dirty page (a guest
- * reset rewrites the BIOS and ACPI blobs).
- */
-static bool bennu_blocks_shipped;
 
 /*
  * Every non-shared migratable block to @fd as records of u32 name length,
@@ -444,7 +462,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     }
     t1 = get_clock_realtime();
     memory_global_dirty_log_sync(true);
-    if (!blocks && !bennu_blocks_shipped) {
+    if (!blocks && !bennu_session.blocks_shipped) {
         error_setg(errp, "x-bennu-cut: the non-shared RAM blocks were not "
                    "shipped yet (blocks)");
         goto out;
@@ -561,7 +579,7 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     if (blocks) {
         /* Only now: a failed cut leaves them dirty for the retry. */
         bennu_clear_blocks();
-        bennu_blocks_shipped = true;
+        bennu_session.blocks_shipped = true;
     }
     ret->pages = idx->len;
     ret->blob = dev->len;
@@ -572,11 +590,11 @@ static BennuCut *bennu_cut(const char *filename, bool skip_zero,
     ret->cpusync_us = cpusync_us;
     ret->sync_us = (t2 - t1) / 1000;
     ret->copy_us = (get_clock_realtime() - t2) / 1000;
-    if (bennu_countdown) {
-        memset(bennu_countdown, 0, bennu_countdown_pages);
+    if (bennu_session.countdown) {
+        memset(bennu_session.countdown, 0, bennu_session.countdown_pages);
     }
-    g_free(bennu_last_cut);
-    bennu_last_cut = g_steal_pointer(&carried);
+    g_free(bennu_session.last_cut);
+    bennu_session.last_cut = g_steal_pointer(&carried);
     /* Last, once nothing can fail: a retried cut closes the epoch once. */
     ret->has_queue_epoch = filter_bennu_cut(&ret->queue_epoch);
     goto out;
@@ -683,7 +701,7 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
         error_setg(errp, "x-bennu-preship: rounds %u, want 1 to 3", rounds);
         return NULL;
     }
-    if (!bennu_blocks_shipped) {
+    if (!bennu_session.blocks_shipped) {
         error_setg(errp, "x-bennu-preship: no x-bennu-cut yet (no "
                    "generation for the standby to stage against)");
         return NULL;
@@ -693,13 +711,13 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
         return NULL;
     }
     npages = qemu_ram_get_used_length(rb) / psize;
-    if (!bennu_countdown) {
-        bennu_countdown = g_malloc0(npages);
-        bennu_countdown_pages = npages;
-    } else if (bennu_countdown_pages != npages) {
+    if (!bennu_session.countdown) {
+        bennu_session.countdown = g_malloc0(npages);
+        bennu_session.countdown_pages = npages;
+    } else if (bennu_session.countdown_pages != npages) {
         error_setg(errp, "x-bennu-preship: RAM block '%s' is %" PRIu64
                    " pages, it was %" PRIu64, qemu_ram_get_idstr(rb), npages,
-                   bennu_countdown_pages);
+                   bennu_session.countdown_pages);
         return NULL;
     }
 
@@ -729,11 +747,11 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
             i = w * BITS_PER_LONG + b;
             if (dirty & (1UL << b)) {
                 ret->dirty++;
-                bennu_countdown[i] = rounds;
+                bennu_session.countdown[i] = rounds;
                 ret->pending++;
                 continue;
             }
-            if (--bennu_countdown[i]) {
+            if (--bennu_session.countdown[i]) {
                 ret->pending++;
                 continue;
             }
@@ -750,7 +768,9 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
          * pend them again, so the next cut carries them.
          */
         for (i = 0; i < idx->len; i++) {
-            bennu_countdown[le64_to_cpu(g_array_index(idx, uint64_t, i))] = 1;
+            uint64_t p = le64_to_cpu(g_array_index(idx, uint64_t, i));
+
+            bennu_session.countdown[p] = 1;
         }
         if (fd >= 0) {
             close(fd);
@@ -829,7 +849,7 @@ BennuSeedPass *coroutine_fn qmp_x_bennu_seed_pass(const char *filename,
         error_setg(errp, "x-bennu-seed-pass: a migration is running");
         return NULL;
     }
-    if (bennu_blocks_shipped) {
+    if (bennu_session.blocks_shipped) {
         error_setg(errp, "x-bennu-seed-pass: the first cut was taken; the "
                    "standby holds a generation, pages ship in cuts (a new "
                    "standby needs x-bennu-restart first)");
@@ -893,10 +913,7 @@ void qmp_x_bennu_restart(Error **errp)
     }
     physical_memory_set_dirty_range(rb->offset, qemu_ram_get_used_length(rb),
                                     1 << DIRTY_MEMORY_MIGRATION);
-    bennu_blocks_shipped = false;
-    g_clear_pointer(&bennu_last_cut, g_free);
-    g_clear_pointer(&bennu_countdown, g_free);
-    bennu_countdown_pages = 0;
+    bennu_session_reset();
 }
 
 /*
@@ -927,11 +944,11 @@ BennuDirty *qmp_x_bennu_dirty(const char *filename,
         error_setg(errp, "x-bennu-dirty: the VM must be stopped");
         return NULL;
     }
-    if (!bennu_last_cut) {
+    if (!bennu_session.last_cut) {
         error_setg(errp, "x-bennu-dirty: no x-bennu-cut yet");
         return NULL;
     }
-    if (bennu_countdown) {
+    if (bennu_session.countdown) {
         error_setg(errp, "x-bennu-dirty: pre-ship rounds ran; the pages "
                    "they handed out are not recorded");
         return NULL;
@@ -948,10 +965,11 @@ BennuDirty *qmp_x_bennu_dirty(const char *filename,
     memory_global_after_dirty_log_sync();
     bits = physical_memory_snapshot_bitmap(snap, rb->offset);
     for (w = 0; w < npages / BITS_PER_LONG; w++) {
-        unsigned long word = bits[w] | (with_last ? bennu_last_cut[w] : 0);
+        unsigned long word = bits[w] |
+                             (with_last ? bennu_session.last_cut[w] : 0);
 
         dirty += ctpopl(bits[w]);
-        last += ctpopl(bennu_last_cut[w]);
+        last += ctpopl(bennu_session.last_cut[w]);
         while (word) {
             uint64_t le = cpu_to_le64(w * BITS_PER_LONG + ctzl(word));
 
