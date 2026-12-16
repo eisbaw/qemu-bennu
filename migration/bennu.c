@@ -58,6 +58,7 @@
 #include "system/cpus.h"
 #include "system/runstate.h"
 #include "migration/blocker.h"
+#include "block/thread-pool.h"
 #include "migration/global_state.h"
 #include "migration/misc.h"
 #include "net/filter-bennu.h"
@@ -764,6 +765,41 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
     return ret;
 }
 
+/* The walk of a seed pass's snapshot, off the main loop. */
+typedef struct BennuSeedScan {
+    const unsigned long *bits;
+    uint64_t npages;
+    int fd;
+    uint64_t pages;
+    Error *err;
+} BennuSeedScan;
+
+/*
+ * Thread pool worker: write the index of every set bit of @opaque's
+ * snapshot to its file.  Touches nothing but the snapshot (owned by the
+ * waiting coroutine), its own buffer and the file.
+ */
+static int bennu_seed_scan(void *opaque)
+{
+    BennuSeedScan *s = opaque;
+    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
+    uint64_t w;
+
+    for (w = 0; w < s->npages / BITS_PER_LONG; w++) {
+        unsigned long word = s->bits[w];
+
+        while (word) {
+            uint64_t le = cpu_to_le64(w * BITS_PER_LONG + ctzl(word));
+
+            word &= word - 1;
+            g_array_append_val(idx, le);
+        }
+    }
+    s->pages = idx->len;
+    return bennu_write(s->fd, idx->data, idx->len * sizeof(uint64_t),
+                       "seed pass index", &s->err) ? 0 : -1;
+}
+
 /*
  * A live seed pass on a running VM, before the first cut: the pages the
  * dirty bitmap holds since the previous pass (the first pass: all of RAM)
@@ -772,17 +808,22 @@ BennuPreship *qmp_x_bennu_preship(const char *filename, uint8_t rounds,
  * page written after the clear is dirty again, so the next pass or the
  * first cut, taken with the VM stopped, carries it.  No page is read
  * here: under the BQL, reading all of a large guest's RAM stalls it.
+ *
+ * Only the dirty sync and the snapshot hold the main loop.  The walk of
+ * the snapshot and the index write (about 90 ms for the 2M pages of the
+ * first pass at 8 GiB) run on the thread pool while this coroutine
+ * yields, so the guest's frames reach the tap meanwhile.  Other commands
+ * of the QMP dispatcher wait for it as before.
  */
-BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
+BennuSeedPass *coroutine_fn qmp_x_bennu_seed_pass(const char *filename,
+                                                  Error **errp)
 {
     size_t psize = qemu_target_page_size();
-    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
     g_autofree DirtyBitmapSnapshot *snap = NULL;
+    BennuSeedScan scan = { .fd = -1 };
     BennuSeedPass *ret;
     RAMBlock *rb;
-    const unsigned long *bits;
-    uint64_t npages, w, t0, t1;
-    int fd;
+    uint64_t npages, t0, t1;
 
     if (migration_is_running()) {
         error_setg(errp, "x-bennu-seed-pass: a migration is running");
@@ -800,6 +841,10 @@ BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
         return NULL;
     }
     npages = qemu_ram_get_used_length(rb) / psize;
+    scan.fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+    if (scan.fd < 0) {
+        return NULL;
+    }
 
     t0 = get_clock_realtime();
     memory_global_dirty_log_sync(false);
@@ -808,31 +853,18 @@ BennuSeedPass *qmp_x_bennu_seed_pass(const char *filename, Error **errp)
     memory_global_after_dirty_log_sync();
     t1 = get_clock_realtime();
 
-    bits = physical_memory_snapshot_bitmap(snap, rb->offset);
-    for (w = 0; w < npages / BITS_PER_LONG; w++) {
-        unsigned long word = bits[w];
-
-        while (word) {
-            uint64_t le = cpu_to_le64(w * BITS_PER_LONG + ctzl(word));
-
-            word &= word - 1;
-            g_array_append_val(idx, le);
-        }
-    }
-
-    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
-    if (fd < 0 || !bennu_write(fd, idx->data, idx->len * sizeof(uint64_t),
-                               "seed pass index", errp)) {
+    scan.bits = physical_memory_snapshot_bitmap(snap, rb->offset);
+    scan.npages = npages;
+    if (thread_pool_submit_co(bennu_seed_scan, &scan) < 0) {
         /* Not handed out: the next pass or the first cut must carry them. */
         bennu_remark_dirty(rb, snap, npages);
-        if (fd >= 0) {
-            close(fd);
-        }
+        close(scan.fd);
+        error_propagate(errp, scan.err);
         return NULL;
     }
-    close(fd);
+    close(scan.fd);
     ret = g_new0(BennuSeedPass, 1);
-    ret->pages = idx->len;
+    ret->pages = scan.pages;
     ret->sync_us = (t1 - t0) / 1000;
     ret->scan_us = (get_clock_realtime() - t1) / 1000;
     return ret;

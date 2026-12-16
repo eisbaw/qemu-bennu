@@ -1780,7 +1780,8 @@
 #
 # @sync-us: dirty sync and bitmap snapshot, microseconds
 #
-# @scan-us: bitmap walk and index write, microseconds
+# @scan-us: bitmap walk and index write, microseconds (on a worker
+#     thread: the main loop runs meanwhile)
 #
 # Since: 11.1
 ##
@@ -1813,6 +1814,7 @@
 { 'command': 'x-bennu-seed-pass',
   'data': { 'filename': 'str' },
   'returns': 'BennuSeedPass',
+  'coroutine': true,
   'features': [ 'unstable' ] }
 
 ##
